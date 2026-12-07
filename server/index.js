@@ -22,6 +22,7 @@ import { createOtherUsageStore, mergeReports } from './other-usage.js';
 import { priceFor } from './pricing.js';
 import { linkScratchWorkspaces } from './scratch-links.js';
 import { createUsageSnapshot } from './usage-snapshot.js';
+import { startUsageResetWatch } from './usage-reset-watch.js';
 import { visibleUsageWindows } from './plan-limits.js';
 import { nextUsagePollAt } from './usage-schedule.js';
 import { activeSessionState } from './session-activity.js';
@@ -1062,6 +1063,14 @@ export function start({ port = PORT, host = HOST, scanner = !MOCK, desktopSync =
       }
       if (accountSync) {
         const stop = startAccountSync();
+        server.once('close', stop);
+      }
+      if (!MOCK) {
+        const stop = startUsageResetWatch({
+          accounts: () => claudeAccounts(),
+          getStatus: (acc, index) => getStatus(acc, index, true),
+          logFile: path.join(DATA_DIR, 'usage-resets.jsonl'),
+        });
         server.once('close', stop);
       }
       if (openBrowser && fs.existsSync(DIST)) {
