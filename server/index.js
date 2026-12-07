@@ -16,20 +16,18 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { startTokenScanner, getTokenReport, mockTokenReport } from './tokens.js';
 import { createOtherUsageStore, mergeReports } from './other-usage.js';
 import { priceFor } from './pricing.js';
-import { linkScratchWorkspaces } from './scratch-links.js';
 import { createUsageSnapshot } from './usage-snapshot.js';
 import { visibleUsageWindows } from './plan-limits.js';
 import { nextUsagePollAt } from './usage-schedule.js';
 import { activeSessionState } from './session-activity.js';
 import { shareLocalChats } from './chat-sharing.js';
-import { importVscodeChats } from './vscode-chat-import.js';
-import { findWindowsDesktopProfiles, syncDesktopSessionRecordsMany, repairEmptyDesktopSessionRecords, repairStaleDesktopSessionRecords, alignDesktopSessionBranches, reconcileWorkSessionRecords } from './desktop-chat-sync.js';
-import { syncMergedDesktopLabelsMany, desktopLabelSyncStatus } from './desktop-label-sync.js';
-import { parseDesktopProcessState } from './desktop-process-state.js';
+import { findWindowsDesktopProfiles } from './desktop-chat-sync.js';
+import { desktopLabelSyncStatus } from './desktop-label-sync.js';
 import { syncCodeSetup } from './code-setup-sync.js';
 import { syncAllAccounts } from './account-sync.js';
 import { fetchCodexStatus } from './codex.js';
@@ -71,29 +69,10 @@ const DESKTOP_SYNC_MS = 10 * 1000;
 const DESKTOP_AUTO_SYNC = process.platform === 'win32' && !MOCK && !ACCOUNTS_DIR && process.env.DESKTOP_AUTO_SYNC !== '0';
 let desktopSyncStatus = { enabled: DESKTOP_AUTO_SYNC, lastRun: null, lastError: null, copied: {}, deleted: 0, repaired: 0, branchesAligned: 0 };
 let labelSyncStatus = { enabled: DESKTOP_AUTO_SYNC, lastRun: null, lastError: null, waiting: false, skippedScopes: [] };
-let labelSyncBusy = false;
 
-function desktopProfileState(profiles = findWindowsDesktopProfiles()) {
-  const script = "@(Get-CimInstance Win32_Process -Filter \"Name = 'Claude.exe'\" | " +
-    "Where-Object { $_.CommandLine -notmatch '--type=' } | " +
-    'Select-Object ExecutablePath,CommandLine) | ConvertTo-Json -Compress';
-  return new Promise((resolve, reject) => {
-    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
-      { encoding: 'utf8', timeout: 10000, windowsHide: true }, (error, stdout) => {
-        if (error) return reject(error);
-        try {
-          const output = String(stdout).trim();
-          const processes = output ? JSON.parse(output) : [];
-          resolve(parseDesktopProcessState(profiles, Array.isArray(processes) ? processes : [processes]));
-        } catch (e) { reject(e); }
-      });
-  });
-}
-
-async function desktopRunning() {
-  const state = await desktopProfileState();
-  return Object.values(state).some(Boolean);
-}
+// Desktop sync runs on a worker thread (server/desktop-sync-worker.js). These ask it to act now and wait for the answer.
+const NO_DESKTOP_SYNC = { ok: false, status: 503, error: 'Desktop sync is not running.' };
+let askDesktopSync = async (_type) => NO_DESKTOP_SYNC;
 
 let claudeProcesses = { at: 0, value: [], pending: null };
 function claudeProcessTree() {
@@ -767,18 +746,8 @@ async function handler(req, res) {
     if (req.method === 'POST' && url.pathname === '/api/chats/sync-desktop') {
       if (MOCK || ACCOUNTS_DIR) return sendJson(res, 400, { error: 'Desktop chat sync requires a direct installation.' });
       if (blocked(req, res)) return;
-      try {
-        const profiles = findWindowsDesktopProfiles();
-        importVscodeIntoDesktop(profiles);
-        const result = syncDesktopSessionRecordsMany(profiles);
-        const copied = { ...desktopSyncStatus.copied };
-        for (const [id, count] of Object.entries(result.copied)) copied[id] = (copied[id] || 0) + count;
-        desktopSyncStatus = { ...desktopSyncStatus, lastRun: Date.now(), lastError: null,
-          copied, deleted: desktopSyncStatus.deleted + (result.deleted || 0) };
-        return sendJson(res, 200, { ...result, deleted: result.deleted || 0 });
-      } catch (error) {
-        return sendJson(res, 409, { error: error.message });
-      }
+      const reply = await askDesktopSync('syncDesktop');
+      return reply.ok ? sendJson(res, 200, reply.result) : sendJson(res, reply.status, { error: reply.error });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/chats/sync-status') {
@@ -788,17 +757,8 @@ async function handler(req, res) {
     if (req.method === 'POST' && url.pathname === '/api/chats/sync-labels') {
       if (MOCK || ACCOUNTS_DIR) return sendJson(res, 400, { error: 'Desktop label sync requires a direct installation.' });
       if (blocked(req, res)) return;
-      if (labelSyncBusy) return sendJson(res, 409, { error: 'Desktop label sync is already running.' });
-      labelSyncBusy = true;
-      try {
-        if (await desktopRunning()) return sendJson(res, 409, { error: 'Fully quit every Claude Desktop instance, including tray icons, then retry.' });
-        const profiles = findWindowsDesktopProfiles();
-        const result = await syncMergedDesktopLabelsMany(profiles, { sourceId: 'personal' });
-        labelSyncStatus = { ...labelSyncStatus, lastRun: Date.now(), lastError: null, skippedScopes: result.skippedScopes || [] };
-        return sendJson(res, 200, { ...result, skippedScopes: result.skippedScopes || [] });
-      } catch (error) {
-        return sendJson(res, 409, { error: error.message });
-      } finally { labelSyncBusy = false; }
+      const reply = await askDesktopSync('syncLabels');
+      return reply.ok ? sendJson(res, 200, reply.result) : sendJson(res, reply.status, { error: reply.error });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/code-setup/sync') {
@@ -939,103 +899,50 @@ function startTokenScan() {
   round();
 }
 
-// VS Code extension chats become Desktop pointers in the profile that owns their config folder
-// (~/.claude is Personal, ~/.claude-<name> is that profile), then sync to every other profile like any other chat.
-function importVscodeIntoDesktop(profiles) {
-  let total = 0;
-  for (const [id, profile] of Object.entries(profiles)) {
-    const configDir = path.join(os.homedir(), id === 'personal' ? '.claude' : `.claude-${id}`);
-    if (!fs.existsSync(path.join(configDir, 'projects'))) continue;
-    try { total += importVscodeChats(profile, { configDir }).imported; }
-    catch (error) { console.warn(`VS Code chat import (${id}): ${error instanceof Error ? error.message : error}`); }
-  }
-  if (total) console.log(`Desktop: imported ${total} VS Code chats`);
-  return total;
-}
+// Desktop sync lives in server/desktop-sync-worker.js. This starts that worker and keeps the status it publishes.
+const DESKTOP_SYNC_WORKER = fileURLToPath(new URL('./desktop-sync-worker.js', import.meta.url));
+const LABEL_CHECK_MS = 30 * 1000;
 
-function startDesktopSync() {
-  const timers = [];
-  const syncNewDesktopRecords = () => {
-    try {
-      const profiles = findWindowsDesktopProfiles();
-      importVscodeIntoDesktop(profiles);
-      const result = syncDesktopSessionRecordsMany(profiles,
-        { minAgeMs: 2000, inspectConflicts: false });
-      const scratch = linkScratchWorkspaces(profiles);
-      if (scratch.linked || scratch.created) console.log(`Desktop scratch folders: ${scratch.linked} linked, ${scratch.created} created`);
-      const copied = { ...desktopSyncStatus.copied };
-      for (const [id, count] of Object.entries(result.copied)) copied[id] = (copied[id] || 0) + count;
-      desktopSyncStatus = { ...desktopSyncStatus, enabled: true, lastRun: Date.now(), lastError: null,
-        copied };
-      if (Object.values(result.copied).some(Boolean)) console.log(`Desktop chats: ${JSON.stringify(result.copied)}`);
-    } catch (error) {
+function startDesktopSync({ auto }) {
+  let worker = null;
+  let stopped = false;
+  let retry = null;
+  let nextId = 1;
+  const waiting = new Map();
+  const finishWaiting = () => { for (const done of waiting.values()) done(NO_DESKTOP_SYNC); waiting.clear(); };
+  const spawn = () => {
+    const current = new Worker(DESKTOP_SYNC_WORKER, { workerData: { auto, DESKTOP_SYNC_MS, LABEL_CHECK_MS } });
+    worker = current;
+    current.unref(); // the server's own lifetime decides when to stop; the worker must not keep the process alive
+    current.on('message', (msg) => {
+      if (msg.type === 'status') { desktopSyncStatus = msg.desktop; labelSyncStatus = msg.labels; }
+      else if (msg.type === 'reply' && waiting.has(msg.id)) { const done = waiting.get(msg.id); waiting.delete(msg.id); done(msg); }
+    });
+    current.on('error', (error) => {
       const message = error instanceof Error ? error.message : String(error);
-      if (message !== desktopSyncStatus.lastError) console.warn(`Desktop chat sync: ${message}`);
+      console.warn(`Desktop sync worker: ${message}`);
       desktopSyncStatus = { ...desktopSyncStatus, lastError: message };
-    }
+    });
+    current.on('exit', () => {
+      if (worker === current) worker = null;
+      finishWaiting();
+      if (!stopped) retry = setTimeout(spawn, 30 * 1000);
+    });
   };
-  timers.push(setTimeout(syncNewDesktopRecords, 1000), setInterval(syncNewDesktopRecords, DESKTOP_SYNC_MS));
-
-  let closedChecks = 0;
-  const profileClosedChecks = {};
-  let syncedDuringClosure = false;
-  const syncClosedDesktopLabels = async () => {
-    if (labelSyncBusy) return;
-    try {
-      const profiles = findWindowsDesktopProfiles();
-      const ids = Object.keys(profiles);
-      if (ids.length < 2) return;
-      const running = await desktopProfileState(profiles);
-      for (const profile of ids) {
-        if (running[profile]) {
-          profileClosedChecks[profile] = 0;
-        } else profileClosedChecks[profile] = (profileClosedChecks[profile] || 0) + 1;
-      }
-      for (const profile of ids) {
-        if (profileClosedChecks[profile] < 2) continue;
-        let repaired = 0;
-        let staleRepaired = 0;
-        for (const source of ids.filter((id) => id !== profile)) {
-          repaired += repairEmptyDesktopSessionRecords(profiles[source], profiles[profile], { targetProfile: 'work' });
-          staleRepaired += repairStaleDesktopSessionRecords(profiles[source], profiles[profile],
-            { targetProfile: 'work', preferLatestTranscript: true });
-        }
-        const reconciled = profile !== 'personal'
-          ? reconcileWorkSessionRecords(profiles.personal, profiles[profile]) : 0;
-        const branchesAligned = alignDesktopSessionBranches(profiles[profile]);
-        desktopSyncStatus = { ...desktopSyncStatus, repaired: desktopSyncStatus.repaired + repaired + staleRepaired,
-          branchesAligned: desktopSyncStatus.branchesAligned + branchesAligned };
-        if (repaired || staleRepaired || reconciled || branchesAligned) console.log(`Desktop ${profile}: repaired ${repaired} empty chats, ${staleRepaired} stale chats, reconciled ${reconciled} chats, aligned ${branchesAligned} branches`);
-      }
-      const open = ids.filter((id) => running[id]);
-      if (open.length) {
-        closedChecks = 0;
-        syncedDuringClosure = false;
-        const targets = ids.filter((id) => !running[id] && profileClosedChecks[id] >= 2);
-        if (targets.length) {
-          labelSyncBusy = true;
-          const result = await syncMergedDesktopLabelsMany(profiles, { targetIds: targets, sourceId: 'personal' });
-          labelSyncStatus = { enabled: true, lastRun: Date.now(), lastError: null, waiting: true, skippedScopes: result.skippedScopes || [] };
-          if (result.updated) console.log(`Desktop labels: synced ${targets.join(', ')}`);
-        } else labelSyncStatus = { ...labelSyncStatus, waiting: true };
-        return;
-      }
-      if (++closedChecks < 2 || syncedDuringClosure) return;
-      labelSyncBusy = true;
-      const result = await syncMergedDesktopLabelsMany(profiles, { sourceId: 'personal' });
-      labelSyncStatus = { enabled: true, lastRun: Date.now(), lastError: null, waiting: false, skippedScopes: result.skippedScopes || [] };
-      if (!Object.values(await desktopProfileState(profiles)).some(Boolean)) syncedDuringClosure = true;
-      if (result.conflicts?.length) console.warn(`Desktop labels: ${result.conflicts.length} assignment conflict(s); first profile wins`);
-      if (result.titles || result.groups) console.log(`Desktop labels: ${result.titles} titles, ${result.groups} groups, ${result.assignments} assignments`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (message !== labelSyncStatus.lastError) console.warn(`Desktop label sync: ${message}`);
-      labelSyncStatus = { ...labelSyncStatus, lastError: message, waiting: false };
-    } finally { labelSyncBusy = false; }
+  askDesktopSync = (type) => new Promise((resolve) => {
+    if (!worker) return resolve(NO_DESKTOP_SYNC);
+    const id = nextId++;
+    waiting.set(id, resolve);
+    worker.postMessage({ type, id });
+  });
+  spawn();
+  return () => {
+    stopped = true;
+    clearTimeout(retry);
+    askDesktopSync = async (_type) => NO_DESKTOP_SYNC;
+    finishWaiting();
+    worker?.terminate();
   };
-  timers.push(setInterval(syncClosedDesktopLabels, 30_000));
-  for (const t of timers) t.unref();
-  return () => { for (const t of timers) { clearTimeout(t); clearInterval(t); } };
 }
 
 /**
@@ -1056,10 +963,8 @@ export function start({ port = PORT, host = HOST, scanner = !MOCK, desktopSync =
         (DASHBOARD_TOKEN ? ' Changes need DASHBOARD_TOKEN (open /?token=... once to set the cookie, or send X-Dashboard-Token / Authorization: Bearer).'
           : ' Changes (add/delete account, sync, sign-in) are blocked until DASHBOARD_TOKEN is set.'));
       if (scanner) startTokenScan();
-      if (desktopSync) {
-        const stop = startDesktopSync();
-        server.once('close', stop);
-      }
+      // The worker always runs so the manual sync buttons work; desktopSync decides whether it also syncs on a timer.
+      server.once('close', startDesktopSync({ auto: desktopSync }));
       if (accountSync) {
         const stop = startAccountSync();
         server.once('close', stop);
