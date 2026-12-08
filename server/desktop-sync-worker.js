@@ -190,8 +190,16 @@ parentPort.on('message', async (msg) => {
 
 publish();
 // Sample profile state early: the 30 s label check alone can miss a Personal Claude opened right after the dashboard starts.
+let autoOpenError = null;
 async function observeProfilesForAutoOpen() {
-  try { autoOpenProfiles(await desktopProfileState(findWindowsDesktopProfiles())); } catch { /* the sync loop reports problems */ }
+  try {
+    autoOpenProfiles(await desktopProfileState(findWindowsDesktopProfiles()));
+    autoOpenError = null;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message !== autoOpenError) console.warn(`Desktop auto-open: ${message}`);
+    autoOpenError = message;
+  }
 }
 if (auto) {
   setTimeout(observeProfilesForAutoOpen, 2000);
