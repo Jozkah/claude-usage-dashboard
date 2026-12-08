@@ -100,6 +100,7 @@ export function AccountTile({ account: a, now, onOpen, onContextMenu }: Props) {
   const tight = ws.length ? ws.reduce((m, w) => (w.used > m.used ? w : m)) : null;
   const reset = tight ? accountReset(a, tight, now) : null;
   const dim = !!a.stale;
+  const needsLogin = ['no_login', 'expired'].includes(a.authStatus ?? a.status);
   const provider = providerOf(a);
   return (
     <div
@@ -123,7 +124,7 @@ export function AccountTile({ account: a, now, onOpen, onContextMenu }: Props) {
       </div>
 
       <div className="mt-auto truncate text-[11.5px] text-subtle-fg">
-        {dim ? <span className="font-medium text-warn">Not live · read {fmtAgo(now - a.fetchedAt)}</span> : reset ? <Reset at={reset.at} /> : a.provider ? a.provider : `${a.sessions?.length ?? 0} open chats`}
+        {dim ? <span className="font-medium text-warn">{needsLogin ? 'Sign in needed' : 'Not live'} · read {fmtAgo(now - a.fetchedAt)}</span> : reset ? <Reset at={reset.at} /> : a.provider ? a.provider : `${a.sessions?.length ?? 0} open chats`}
       </div>
     </div>
   );

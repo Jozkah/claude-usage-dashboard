@@ -90,6 +90,20 @@ export function credentialsExpired(creds, now) {
 }
 
 /**
+ * Environment for the spawned `claude auth login` window. The Claude Code installer puts claude.exe in
+ * ~/.local/bin, which is often missing from the dashboard's PATH, so that folder is added first when it holds claude.exe.
+ */
+export function loginEnv(env, home = os.homedir(), exists = fs.existsSync) {
+  const out = { ...env };
+  const key = Object.keys(out).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
+  const localBin = path.join(home, '.local', 'bin');
+  const dirs = String(out[key] ?? '').split(path.delimiter).filter(Boolean);
+  const listed = dirs.some((d) => path.resolve(d).toLowerCase() === localBin.toLowerCase());
+  if (!listed && exists(path.join(localBin, 'claude.exe'))) out[key] = [localBin, ...dirs].join(path.delimiter);
+  return out;
+}
+
+/**
  * Which Claude Desktop profile belongs to an account's config folder.
  * `~/.claude` is the normal (Personal) app; `~/.claude-<name>` maps to the separate profile `<Name>`
  * (launch-profile.ps1). Anything else has no Desktop profile.
