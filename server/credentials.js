@@ -50,6 +50,7 @@ const MARGIN_MS = 60_000;
 
 const refreshing = new Map(); // configDir -> in-flight promise (single flight per folder)
 const failedAt = new Map();   // configDir -> time of last failed renewal
+const rejections = new Map(); // configDir -> { status, reason } when Anthropic refused the saved refresh token
 
 const usable = (c, now) => Boolean(c && c.accessToken && !(Number(c.expiresAt) > 0 && Number(c.expiresAt) < now + MARGIN_MS));
 
@@ -95,7 +96,12 @@ async function doRefresh(configDir, stale, { fetchImpl = fetch, now = Date.now, 
     const res = await fetchImpl(OAUTH_TOKEN_URL, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal,
     });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
+    if (!res.ok) {
+      // Anthropic says why in the body, e.g. invalid_grant "Refresh token not found or invalid" (no secrets in it).
+      const body = await Promise.resolve().then(() => res.json()).catch(() => null);
+      rejections.set(configDir, { status: res.status, reason: (body && (body.error_description || body.error)) || 'HTTP ' + res.status });
+      throw new Error('HTTP ' + res.status);
+    }
     data = await res.json();
   } catch {
     // Another process may have renewed (and rotated the refresh token) while we were asking.
@@ -125,5 +131,16 @@ async function doRefresh(configDir, stale, { fetchImpl = fetch, now = Date.now, 
   }
   if (!stored) console.warn(`Could not save the renewed login to ${file}; sign in again if this account shows as expired.`);
   failedAt.delete(configDir);
+  rejections.delete(configDir);
   return oauth;
+}
+
+/** Why Anthropic last refused this folder's saved login, or null. Cleared by the next successful renewal. */
+export function refreshRejection(configDir) {
+  return rejections.get(path.resolve(configDir)) || null;
+}
+
+/** True when the folder's login file was written after `sinceMs`: a sign-in, or Claude Code or a renewal rotated it. */
+export async function loginFileChangedSince(configDir, sinceMs) {
+  try { return (await fs.stat(path.join(configDir, '.credentials.json'))).mtimeMs > sinceMs; } catch { return false; }
 }

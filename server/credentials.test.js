@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { refreshCredentials, readCredentials, OAUTH_TOKEN_URL, OAUTH_CLIENT_ID } from './credentials.js';
+import { refreshCredentials, readCredentials, refreshRejection, loginFileChangedSince, OAUTH_TOKEN_URL, OAUTH_CLIENT_ID } from './credentials.js';
 
 const NOW = 1_800_000_000_000;
 function setup(oauth) {
@@ -67,6 +67,23 @@ test('returns null on a refused refresh and backs off', async () => {
   assert.equal(await refreshCredentials(dir, stale, { fetchImpl: bad, now: () => NOW + 1000 }), null);
   assert.equal(calls, 1);
   assert.equal(read(dir).claudeAiOauth.refreshToken, 'r1');
+});
+
+test('remembers why Anthropic refused the refresh token, and clears it after a renewal', async () => {
+  const dir = setup(stale);
+  const refused = async () => ({ ok: false, status: 400, json: async () => ({ error: 'invalid_grant', error_description: 'Refresh token not found or invalid' }) });
+  await refreshCredentials(dir, stale, opts(refused));
+  assert.deepEqual(refreshRejection(dir), { status: 400, reason: 'Refresh token not found or invalid' });
+  await refreshCredentials(dir, stale, { fetchImpl: ok({ access_token: 'new', refresh_token: 'r2', expires_in: 60 }), now: () => NOW + 60_000, retryMs: 0 });
+  assert.equal(refreshRejection(dir), null);
+});
+
+test('loginFileChangedSince sees a login file written after the given time', async () => {
+  const dir = setup(stale);
+  const written = fs.statSync(path.join(dir, '.credentials.json')).mtimeMs;
+  assert.equal(await loginFileChangedSince(dir, written - 1000), true);
+  assert.equal(await loginFileChangedSince(dir, written + 1000), false);
+  assert.equal(await loginFileChangedSince(path.join(dir, 'missing'), 0), false);
 });
 
 test('returns null without a refresh token or credentials file, and never throws on network errors', async () => {

@@ -3,7 +3,25 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeAccounts, uniqueIds, validateConfigDir, sanitizeHistory, historyPoints, sessionFileFresh, credentialsExpired } from './account-utils.js';
+import { normalizeAccounts, uniqueIds, validateConfigDir, sanitizeHistory, historyPoints, sessionFileFresh, credentialsExpired, loginEnv } from './account-utils.js';
+
+test('loginEnv puts ~/.local/bin first when claude.exe is there and not on PATH', () => {
+  const home = path.join('C:', 'Users', 'me');
+  const localBin = path.join(home, '.local', 'bin');
+  const env = { Path: path.join('C:', 'Windows') + path.delimiter + path.join('C:', 'tools') };
+  const out = loginEnv(env, home, (p) => p === path.join(localBin, 'claude.exe'));
+  assert.equal(out.Path, [localBin, env.Path].join(path.delimiter));
+  assert.equal(out.PATH, undefined);
+});
+
+test('loginEnv leaves PATH alone when claude is already listed or missing', () => {
+  const home = path.join('C:', 'Users', 'me');
+  const localBin = path.join(home, '.local', 'bin');
+  const listed = { PATH: localBin + path.delimiter + 'x' };
+  assert.equal(loginEnv(listed, home, () => true).PATH, listed.PATH);
+  const bare = { PATH: 'x' };
+  assert.equal(loginEnv(bare, home, () => false).PATH, 'x');
+});
 
 test('normalizeAccounts drops malformed and duplicate entries', () => {
   const good = { id: 'a', name: 'A', configDir: '/x' };

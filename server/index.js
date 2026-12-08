@@ -39,11 +39,11 @@ import { createCodexSessionReader } from './codex-sessions.js';
 import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, streamFile, writeFileAtomic, createInflight,
   parseAllowedHosts, hostAllowed, guardMutation, SECURITY_HEADERS } from './http-utils.js';
 import { slug, expandHome, normalizeAccounts, uniqueIds, validateConfigDir, sanitizeHistory, historyPoints,
-  credentialsExpired, desktopProfileFor } from './account-utils.js';
+  credentialsExpired, desktopProfileFor, loginEnv } from './account-utils.js';
 import { createSessionReader } from './sessions.js';
 import { routeDesktopSessions } from './session-owner.js';
 import { createDesktopLimitReader } from './desktop-limit-events.js';
-import { readCredentials, refreshCredentials } from './credentials.js';
+import { readCredentials, refreshCredentials, refreshRejection, loginFileChangedSince } from './credentials.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(__dirname, '..', 'dist');
@@ -51,6 +51,13 @@ const DIST = path.join(__dirname, '..', 'dist');
 const PORT = Number(process.env.PORT || 4777);
 const NO_REFRESH = process.env.DASHBOARD_NO_REFRESH === '1';
 const EXPIRED_MESSAGE = 'Login expired and could not be renewed automatically. Use "Sign in for usage" or open Claude Code with this account.';
+/** Names the real reason when Anthropic refused the saved login; the sign-in button fixes it either way. */
+function expiredMessage(configDir) {
+  const rejected = refreshRejection(configDir);
+  return rejected
+    ? `Anthropic rejected the saved login (${rejected.reason}). Use "Sign in for usage" once; usage then updates by itself.`
+    : EXPIRED_MESSAGE;
+}
 const HOST = process.env.HOST || '127.0.0.1';
 const MOCK = process.env.MOCK === '1';
 const DATA_DIR = process.env.DATA_DIR || os.homedir();
@@ -305,7 +312,7 @@ async function fetchStatus(acc) {
   }
   const plan = planLabel(creds);
   if (credentialsExpired(creds, Date.now())) {
-    return { ...base, plan, status: 'expired', message: EXPIRED_MESSAGE };
+    return { ...base, plan, status: 'expired', message: expiredMessage(configDir) };
   }
   // One timeout covers connecting AND reading the body.
   const controller = new AbortController();
@@ -326,7 +333,7 @@ async function fetchStatus(acc) {
       if (fresh && fresh.accessToken && fresh.accessToken !== creds.accessToken) res = await call(fresh.accessToken);
     }
     if (res.status === 401) {
-      return { ...base, plan, status: 'expired', message: EXPIRED_MESSAGE };
+      return { ...base, plan, status: 'expired', message: expiredMessage(configDir) };
     }
     if (res.status === 403) {
       return { ...base, plan, status: 'error', message: 'Usage endpoint refused the login (HTTP 403). Re-login may not help; the login may lack access or be blocked.' };
@@ -496,7 +503,10 @@ async function loadStatus(acc, index, force) {
   const pausable = previous?.windows
     ? { ...previous, windows: previous.windows.filter((w) => w.key !== 'extra_usage') } : previous;
   const nextPollAt = previous?.nextPollAt || nextUsagePollAt(pausable, Date.now());
-  const recheckDue = Date.now() - (lastLivePoll.get(acc.id) || 0) >= PAUSED_RECHECK_MS;
+  const sinceLive = lastLivePoll.get(acc.id) || 0;
+  // A new login file (sign-in or Claude Code renewal) means the paused account should be read now, not at its reset.
+  const recheckDue = Date.now() - sinceLive >= PAUSED_RECHECK_MS
+    || await loginFileChangedSince(expandHome(acc.configDir), sinceLive);
   if (previous && nextPollAt > Date.now() && !force && !recheckDue) {
     latestUsage?.deferUntil(acc, nextPollAt);
     const paused = previous.stale
@@ -710,7 +720,7 @@ async function handler(req, res) {
         const cliProv = isCliProvider(account.provider) ? CLI_PROVIDERS[account.provider] : null;
         if (cliProv && !cliProv.login) { loginStartedAt.delete(id); return sendJson(res, 400, { error: `${cliProv.label} has no sign-in window. Set its API key in the dashboard server's environment instead.` }); }
         const child = spawn('cmd.exe', ['/k', cliProv ? cliProv.login : 'claude auth login'], {
-          env: { ...process.env, ...(cliProv?.env ? { [cliProv.env]: configDir } : cliProv ? {} : { CLAUDE_CONFIG_DIR: configDir }) },
+          env: loginEnv({ ...process.env, ...(cliProv?.env ? { [cliProv.env]: configDir } : cliProv ? {} : { CLAUDE_CONFIG_DIR: configDir }) }),
           detached: true, stdio: 'ignore', windowsHide: false,
         });
         await new Promise((resolve, reject) => {
