@@ -189,7 +189,12 @@ parentPort.on('message', async (msg) => {
 });
 
 publish();
+// Sample profile state early: the 30 s label check alone can miss a Personal Claude opened right after the dashboard starts.
+async function observeProfilesForAutoOpen() {
+  try { autoOpenProfiles(await desktopProfileState(findWindowsDesktopProfiles())); } catch { /* the sync loop reports problems */ }
+}
 if (auto) {
+  setTimeout(observeProfilesForAutoOpen, 2000);
   setTimeout(syncNewDesktopRecords, 1000);
   setInterval(syncNewDesktopRecords, DESKTOP_SYNC_MS);
   setInterval(syncClosedDesktopLabels, LABEL_CHECK_MS);
