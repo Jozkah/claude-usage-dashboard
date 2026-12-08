@@ -23,6 +23,7 @@ function launchProfileWindow(name) {
   const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
     '-File', script, '-Name', name], { detached: true, stdio: 'ignore', windowsHide: true });
   child.on('error', (error) => console.warn(`Desktop ${name} auto-open: ${error.message}`));
+  child.on('exit', (code) => { if (code) console.warn(`Desktop ${name} auto-open: launcher exited with code ${code}; see data\\launcher.log`); });
   child.unref();
   console.log(`Desktop: opening ${name} with the main Claude`);
 }
