@@ -5,8 +5,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { parentPort, workerData } from 'node:worker_threads';
+import { createProfileAutoOpen } from './profile-auto-open.js';
 import { importVscodeChats } from './vscode-chat-import.js';
 import { linkScratchWorkspaces } from './scratch-links.js';
 import { findWindowsDesktopProfiles, syncDesktopSessionRecordsMany, repairEmptyDesktopSessionRecords, repairStaleDesktopSessionRecords, alignDesktopSessionBranches, reconcileWorkSessionRecords } from './desktop-chat-sync.js';
@@ -14,6 +16,17 @@ import { syncMergedDesktopLabelsMany } from './desktop-label-sync.js';
 import { parseDesktopProcessState } from './desktop-process-state.js';
 
 const { auto, DESKTOP_SYNC_MS, LABEL_CHECK_MS } = workerData;
+
+// Work and Work (Shared) open with the main Claude. launch-profile.ps1 is the same launcher the Start menu shortcuts use.
+function launchProfileWindow(name) {
+  const script = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'launch-profile.ps1');
+  const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass',
+    '-File', script, '-Name', name], { detached: true, stdio: 'ignore', windowsHide: true });
+  child.on('error', (error) => console.warn(`Desktop ${name} auto-open: ${error.message}`));
+  child.unref();
+  console.log(`Desktop: opening ${name} with the main Claude`);
+}
+const autoOpenProfiles = createProfileAutoOpen({ launch: launchProfileWindow });
 
 let desktopSyncStatus = { enabled: true, lastRun: null, lastError: null, copied: {}, deleted: 0, repaired: 0, branchesAligned: 0 };
 let labelSyncStatus = { enabled: true, lastRun: null, lastError: null, waiting: false, skippedScopes: [] };
@@ -96,6 +109,7 @@ async function syncClosedDesktopLabels() {
     const ids = Object.keys(profiles);
     if (ids.length < 2) return;
     const running = await desktopProfileState(profiles);
+    autoOpenProfiles(running);
     for (const profile of ids) {
       if (running[profile]) {
         profileClosedChecks[profile] = 0;
