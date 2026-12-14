@@ -39,7 +39,7 @@ import { CLI_PROVIDERS, isCliProvider, isClaudeAccount } from './cli-providers.j
 import { createCodexSessionReader } from './codex-sessions.js';
 import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, streamFile, writeFileAtomic, createInflight,
   parseAllowedHosts, hostAllowed, guardMutation, SECURITY_HEADERS } from './http-utils.js';
-import { slug, expandHome, normalizeAccounts, uniqueIds, validateConfigDir, sanitizeHistory, historyPoints,
+import { slug, expandHome, normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints,
   credentialsExpired, desktopProfileFor, loginEnv } from './account-utils.js';
 import { createSessionReader } from './sessions.js';
 import { routeDesktopSessions } from './session-owner.js';
@@ -667,13 +667,18 @@ async function handler(req, res) {
       const accounts = [...loadAccounts()];
       let configDir = rawDir;
       const cli = isCliProvider(body.provider) ? CLI_PROVIDERS[body.provider] : null;
-      if (!MOCK && cli && body.create === true) {
+      if (!MOCK && body.create === true && (cli || !body.provider)) {
         // A second login needs its own folder. Create it, but only directly inside the user's home folder.
-        const target = path.resolve(expandHome(rawDir));
-        if (path.dirname(target) !== path.resolve(os.homedir()) || !cli.folder.test(path.basename(target))) {
-          return sendJson(res, 400, { error: `A new ${cli.label} folder must be named like ${cli.example}, directly in your home folder.` });
+        let target;
+        try {
+          target = cli ? path.resolve(expandHome(rawDir)) : newClaudeConfigDir(rawDir);
+          if (cli && (path.dirname(target) !== path.resolve(os.homedir()) || !cli.folder.test(path.basename(target)))) {
+            return sendJson(res, 400, { error: `A new ${cli.label} folder must be named like ${cli.example}, directly in your home folder.` });
+          }
+          if (!fs.existsSync(target)) fs.mkdirSync(target);
+        } catch (error) {
+          return sendJson(res, 400, { error: error.message });
         }
-        fs.mkdirSync(target, { recursive: true });
       }
       if (!MOCK) {
         try { configDir = validateConfigDir(rawDir, accounts.map((a) => a.configDir)); } catch (error) {

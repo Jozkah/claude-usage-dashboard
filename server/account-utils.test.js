@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeAccounts, uniqueIds, validateConfigDir, sanitizeHistory, historyPoints, sessionFileFresh, credentialsExpired, loginEnv } from './account-utils.js';
+import { normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints, sessionFileFresh, credentialsExpired, loginEnv } from './account-utils.js';
 
 test('loginEnv puts ~/.local/bin first when claude.exe is there and not on PATH', () => {
   const home = path.join('C:', 'Users', 'me');
@@ -50,6 +50,14 @@ test('validateConfigDir requires an existing, new directory', () => {
     const file = path.join(dir, 'f'); fs.writeFileSync(file, '');
     assert.throws(() => validateConfigDir(file), /directory/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('new Claude folders must be named profiles directly under home', () => {
+  const home = path.join(os.tmpdir(), 'account-home');
+  assert.equal(newClaudeConfigDir('~/.claude-team', home), path.join(home, '.claude-team'));
+  assert.throws(() => newClaudeConfigDir('~/other/.claude-team', home), /directly in your home/);
+  assert.throws(() => newClaudeConfigDir('~/.codex', home), /named like/);
+  assert.throws(() => newClaudeConfigDir('~/../.claude-team', home), /directly in your home/);
 });
 
 test('history sanitising and safe lookup', () => {

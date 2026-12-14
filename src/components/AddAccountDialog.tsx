@@ -41,7 +41,7 @@ export const AddAccountDialog = memo(function AddAccountDialog({ open, onClose, 
     setBusy(true);
     setError('');
     let err: string | null;
-    try { err = await addAccount(name, dir, service === 'claude' ? undefined : service, service !== 'claude' && create); }
+    try { err = await addAccount(name, dir, service === 'claude' ? undefined : service, create); }
     catch (ex) { err = ex instanceof Error ? ex.message : 'Could not add the account.'; }
     finally { setBusy(false); }
     if (!openRef.current) return; // dialog was closed while the request ran
@@ -74,7 +74,7 @@ export const AddAccountDialog = memo(function AddAccountDialog({ open, onClose, 
         <p className="mt-2 text-xs leading-relaxed text-muted-fg">
           {service === 'claude' ? (
             <>The folder that account logs into (its <code className="rounded bg-frame px-1">CLAUDE_CONFIG_DIR</code>).
-              Log in there once with Claude Code first. Running in Docker? Mount the folder under <code className="rounded bg-frame px-1">/accounts</code> instead.</>
+              Create a new folder here, then use the account’s sign-in button. Running in Docker? Mount the folder under <code className="rounded bg-frame px-1">/accounts</code> instead.</>
           ) : (
             service === 'cursor' ? (
               <>Cursor keeps no login file here. Any folder works as a label (usually <code className="rounded bg-frame px-1">~/.cursor</code>); the plan is read with a Cursor API key. Start the dashboard server with <code className="rounded bg-frame px-1">CURSOR_API_KEY</code> set, or <code className="rounded bg-frame px-1">CURSOR_API_KEY_&lt;ACCOUNT_ID&gt;</code> for each extra account.</>
@@ -84,10 +84,10 @@ export const AddAccountDialog = memo(function AddAccountDialog({ open, onClose, 
           )}
         </p>
 
-        {service !== 'claude' && service !== 'opencode' && (
+        {service !== 'opencode' && (
           <label className="mt-3 flex items-center gap-2 text-xs text-muted-fg">
             <input type="checkbox" checked={create} onChange={(e) => setCreate(e.target.checked)} />
-            Create the folder if it does not exist (for a second {SERVICES[service].product} login, e.g. <code className="rounded bg-frame px-1">{SERVICES[service].dir}-work</code>)
+            Create the folder if it does not exist (for a separate {SERVICES[service].product} login)
           </label>
         )}
 

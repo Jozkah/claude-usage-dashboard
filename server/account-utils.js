@@ -55,6 +55,16 @@ export function validateConfigDir(input, existingDirs = [], home = os.homedir())
   return resolved;
 }
 
+/** Limit automatic Claude profile creation to a named folder directly under home. */
+export function newClaudeConfigDir(input, home = os.homedir()) {
+  const resolved = path.resolve(expandHome(String(input || '').trim(), home));
+  if (path.dirname(resolved) !== path.resolve(home) ||
+      !/^\.claude-[a-z0-9][a-z0-9_-]*$/i.test(path.basename(resolved))) {
+    throw new Error('A new Claude folder must be named like ~/.claude-work, directly in your home folder.');
+  }
+  return resolved;
+}
+
 const isPoint = (p) => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
 
 /** Sanitize loaded history into null-prototype maps of arrays of [ms, used]. */
