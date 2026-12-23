@@ -58,14 +58,14 @@ test('a chat that opens as it is stays as it is', () => withProject((p) => {
     { sessionId: `local_${ID(1)}`, cwd: p.project, originCwd: p.project },
     { sessionId: `local_${ID(1)}`, cwd: p.tree('calm-euler-0a1b2c'), originCwd: p.tree('calm-euler-0a1b2c') },
     { sessionId: `local_${ID(1)}` },
+    p.chat(1, 'gone-0a1b2c', { branch: 'main', sshConfig: { host: 'x' } }), // its folders are on another computer
   ]) assert.equal(p.repair(facts), null);
 }));
 
 test('a chat without a worktree does not ask for a branch that is checked out elsewhere, because Desktop refuses that', () => withProject((p) => {
-  const facts = p.chat(1, 'calm-euler-0a1b2c', { branch: 'main' });
+  const facts = p.chat(1, 'calm-euler-0a1b2c', { branch: 'main', sourceBranch: 'develop', lastWorktreeBranch: 'main' });
   p.log(facts.cliSessionId, facts.cwd, 'feature/first', 'feature/last', 'HEAD', 'main');
-  assert.equal(p.repair(facts)?.branch, 'feature/last');
-  assert.equal(p.repair(facts)?.worktreePath, facts.cwd);
+  assert.deepEqual(p.repair(facts), { cwd: facts.cwd, originCwd: p.project, worktreePath: facts.cwd, worktreeName: 'calm-euler-0a1b2c', branch: 'feature/last', sourceBranch: 'develop' });
   p.add('other', 'feature/last');
   assert.equal(p.repair(facts)?.branch, 'feature/first');
   p.add('third', 'feature/first');

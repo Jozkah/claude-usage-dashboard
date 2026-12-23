@@ -92,12 +92,13 @@ export function createPlaces(chats, { logFolders = [] } = {}) {
 
   /** What `facts` should say, or null when Desktop can go on with the chat as it is. @param {Record<string, any>} facts */
   function repair(facts) {
-    const { cwd, originCwd, worktreePath, branch } = facts;
+    const { cwd, originCwd, worktreePath, branch, sourceBranch } = facts;
     const folder = worktreePath || cwd;
     const [, project, name] = IN_WORKTREE.exec(folder || '') || [];
-    if (!project || !exists(project)) return null;
+    if (!project || facts.sshConfig || facts.wslConfig || !exists(project)) return null;
     const guest = (isSecond(facts) || !worktreePath) && belongsToAnother(folder, facts);
-    const worktree = { cwd, originCwd: project, worktreePath: folder, worktreeName: name };
+    const home = originCwd && originCwd !== cwd && exists(originCwd) ? originCwd : project;
+    const worktree = { cwd, originCwd: home, worktreePath: folder, worktreeName: name, ...(sourceBranch && { sourceBranch }) };
     if (!isGone(folder)) {
       if (worktreePath ? !guest : !branch || cwd === originCwd || branchIn(folder) !== branch) return null;
       return guest ? { cwd, originCwd: cwd } : { ...worktree, branch };
@@ -109,7 +110,7 @@ export function createPlaces(chats, { logFolders = [] } = {}) {
     const used = inUse(project);
     if (!used.has(wanted)) return null;
     const free = [...attempt(() => loggedBranches(logFolders, facts.cliSessionId, folder), []), `claude/${name}`].find((candidate) => !used.has(candidate));
-    return { ...worktree, originCwd: originCwd === cwd ? project : originCwd, branch: free || none };
+    return { ...worktree, branch: free || none };
   }
 
   return {
