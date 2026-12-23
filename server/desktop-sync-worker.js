@@ -10,6 +10,7 @@ import { createProfileAutoOpen } from './profile-auto-open.js';
 import { loadState, saveState } from './sync-support.js';
 
 const CHECK_MS = 2000;
+const PREPARE_LOGS_MS = 50;
 const windows = process.platform === 'win32';
 const desktop = createDesktopSync({ closeDesktop });
 
@@ -62,4 +63,7 @@ async function check() {
 }
 
 publish();
-if (workerData.auto) check();
+if (workerData.auto) {
+  check();
+  if (windows) setInterval(desktop.prepareLogs, PREPARE_LOGS_MS); // on a Mac no window has linked logs
+}

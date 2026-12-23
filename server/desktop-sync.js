@@ -8,6 +8,7 @@ import { syncDesktopSidebars } from './desktop-label-sync.js';
 import { importVscodeChats } from './vscode-chat-import.js';
 import { linkScratchWorkspaces } from './scratch-links.js';
 import { backupsDir, pruneOldChatBackups, withSyncLock } from './sync-support.js';
+import { createWorktreeLogs } from './worktree-logs.js';
 
 /** The Claude Code folder of a Desktop profile. */
 export const configDirOf = (id, home = os.homedir()) => path.join(home, id === 'personal' ? '.claude' : `.claude-${id}`);
@@ -25,6 +26,7 @@ const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles = findDesktopProfiles, log = console, closeDesktop } = {}) {
   const index = createChatIndex();
   const transcripts = new Map();
+  const worktreeLogs = createWorktreeLogs();
   /** What the last look at the accounts showed. @type {{ profiles: Record<string, string>, startedAt: Record<string, number | null> }} */
   let seen = { profiles: {}, startedAt: {} };
   let nextRound = 0;
@@ -56,6 +58,8 @@ export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles 
     const configDirs = Object.fromEntries(ids.map((id) => [id, configDirOf(id, home)]));
     const { imported } = importVscodeChats(profiles, { configDirs, index, stateDir, seen: transcripts });
     const chats = syncDesktopChats(profiles, { index, startedAt, settleMs, stateDir, errors });
+    const known = ids.flatMap((id) => [...index.read(profiles[id])?.chats.values() || []].map(({ facts }) => facts));
+    worktreeLogs.follow(known, Object.values(configDirs).map((folder) => path.join(folder, 'projects')));
     const scratch = process.platform === 'win32' ? linkScratchWorkspaces(profiles, { home, index }) : { linked: 0, created: 0 };
     const sidebar = ids.length > 1
       ? await syncDesktopSidebars(profiles, { index, targets: ids.filter((id) => startedAt[id] === null), stateDir, errors }) : null;
@@ -105,6 +109,8 @@ export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles 
   return {
     sync,
     status: () => structuredClone(status),
+    /** Called many times a second, see worktree-logs.js. */
+    prepareLogs: worktreeLogs.look,
 
     /**
      * Called every couple of seconds. Runs a round when it is time, and right away when a window was closed: the person

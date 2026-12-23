@@ -111,3 +111,16 @@ test('chat backups older than 30 days are removed, also those next to the chats'
   await w.desktop.tick();
   for (const folder of folders) assert.deepEqual([old, recent].map((file) => fs.existsSync(path.join(folder, file))), [false, true]);
 }));
+
+test('a chat whose worktree has to be made anew keeps its conversation in an account with linked logs', () => withDesktop(['personal', 'third'], async (w) => {
+  const project = path.join(w.home, 'project');
+  const logs = path.join(w.home, '.claude', 'projects');
+  for (const folder of [project, logs, path.join(w.home, '.claude-third')]) fs.mkdirSync(folder, { recursive: true });
+  fs.symlinkSync(logs, path.join(w.home, '.claude-third', 'projects'), 'junction');
+  const [lost, worktree] = ['gone-otter-999999', 'calm-euler-0a1b2c'].map((name) => path.join(project, '.claude', 'worktrees', name));
+  w.chat('personal', 1, { originCwd: project, worktreePath: lost });
+  await w.desktop.sync({ settleMs: 0 });
+  fs.mkdirSync(worktree, { recursive: true });
+  w.desktop.prepareLogs();
+  assert.ok(fs.existsSync(path.join(logs, worktree.replace(/[^a-zA-Z0-9]/g, '-'))));
+}));
