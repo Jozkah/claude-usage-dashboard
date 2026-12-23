@@ -148,7 +148,7 @@ That lets anyone on your network see your usage percentages (never your logins).
 
 ```bash
 npm run typecheck   # tsc, covers src/ and vite.config.ts
-npm run typecheck:server  # checkJs over server/*.js (non-blocking, reports existing type errors)
+npm run typecheck:server  # checkJs over server/*.js
 npm run lint        # eslint + react-hooks rules on src/
 npm test            # node:test over server/*.test.js and src/lib/lib.test.mjs (runner: scripts/run-tests.mjs)
 npm run test:coverage
@@ -164,8 +164,9 @@ Windows launchers write logs to `data/` (`dashboard-watchdog.log`, `dashboard-se
   Tokens never reach the browser.
 - It uses an **unofficial, undocumented endpoint** (the one Claude Code's `/usage` uses). It can
   change or stop working without notice. If the format changes, the card shows the raw response.
-- It never refreshes or changes a login. If a card says the login expired, open Claude Code with
-  that account once. On a direct Windows installation, choose **Sign in for usage** on its card to open Claude Code's sign-in for that account. Complete the sign-in in the new window; the dashboard checks again automatically. Desktop sign-in and Claude Code usage login are separate.
+- An expired login is renewed the way Claude Code does it and written back to its file. `DASHBOARD_NO_REFRESH=1`
+  turns that off, and a file that cannot be written (Docker) is left alone.
+- If a card asks you to sign in, choose **Sign in for usage** on it (Windows and macOS) and complete the sign-in in the new window; the dashboard checks again automatically. Elsewhere, open Claude Code with that account once. Desktop sign-in and Claude Code usage login are separate.
 - History starts when you first run the dashboard and grows while it is running. The latest
   successful usage reading is also saved in `~/.claude-usage-latest.json` (or `DATA_DIR`). If a
   later reading fails, the dashboard shows that saved reading with its timestamp until live usage
@@ -182,8 +183,9 @@ Windows launchers write logs to `data/` (`dashboard-watchdog.log`, `dashboard-se
   without readings in the selected range display that fact instead of an endless loading state.
 - Local chat-log cost estimates use [Anthropic's API prices](https://platform.claude.com/docs/en/about-claude/pricing),
   including model-specific prompt caching, Haiku 5.5 long prompts, and recorded fast mode,
-  US inference, batch, and web search usage. Changing the price table rebuilds saved estimates
-  from chat logs. Estimates are not subscription charges.
+  US inference, batch, and web search usage. The tokens of every day are saved, the prices are not, so a corrected
+  price table also corrects the past. Messages copied into a forked chat count once. Estimates are not subscription
+  charges.
 - The trend charts, rings and counters are animated. Animations switch off automatically if your
   system asks for reduced motion.
 

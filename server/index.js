@@ -153,6 +153,7 @@ async function runAccountSync() {
 }
 function startAccountSync() {
   const run = async () => {
+    if (claudeAccounts().length < 2) return; // nothing to share yet
     try {
       const r = await runAccountSync();
       const n = r.accounts.reduce((t, a) => t + a.setup.skills + a.setup.commands + a.setup.agents + a.setup.plugins, 0);
@@ -844,7 +845,16 @@ function isEntryPoint() {
   } catch { return false; }
 }
 
+/** Without this, nothing in the log file of the watchdog says when it happened. */
+function addTimesToLog() {
+  for (const level of ['log', 'warn', 'error']) {
+    const write = console[level].bind(console);
+    console[level] = (...args) => write(new Date().toLocaleString('sv'), ...args);
+  }
+}
+
 if (isEntryPoint()) {
+  if (!process.stdout.isTTY) addTimesToLog();
   dropSessionVariables(process.env);
   start().then((server) => {
     const shutdown = () => {
