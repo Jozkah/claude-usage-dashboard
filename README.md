@@ -35,6 +35,20 @@ npm start          # http://localhost:4777
 
 On Windows, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-windows.ps1` once after building. It adds a Dashboard Desktop shortcut and starts the background sync service at sign-in. After moving the project folder, start the dashboard once from its new place: it corrects its own sign-in entries. The background launcher keeps the browser closed; open <http://localhost:4777> when needed. `scripts/open-dashboard.ps1` starts the service and opens the browser.
 
+### Set it up on a Mac
+
+Install Node.js, clone this repository into your home folder, then run one command in it:
+
+```bash
+npm run setup:mac
+```
+
+It installs and builds everything and starts the dashboard, now and at every login. It runs in the background, comes back by itself when it ends, and opens with the *Dashboard* icon on your Desktop. macOS tells you once that a background item was added. Run the same command again after an update (`git pull`), after moving the project folder and after changing Node.js.
+
+- Keep the project out of Desktop, Documents, Downloads and iCloud Drive, because macOS keeps background programs out of them.
+- Settings from the [table below](#settings-environment-variables) are kept when they are set for this command, for example `PORT=5000 npm run setup:mac`.
+- To remove it again: `launchctl bootout gui/$(id -u)/local.claude-usage-dashboard; rm ~/Library/LaunchAgents/local.claude-usage-dashboard.plist ~/Desktop/Dashboard.webloc`
+
 ### Move account setup to a Mac
 
 On the Windows computer, export account names, provider choices, seat labels and home-relative folder names:
@@ -43,16 +57,13 @@ On the Windows computer, export account names, provider choices, seat labels and
 node scripts/transfer-accounts.mjs export "$env:USERPROFILE\Desktop\claude-accounts.json"
 ```
 
-Move `claude-accounts.json` to the Mac. It contains no login tokens or chat transcripts. On the Mac, install Node.js 20 or newer, clone this repository, then run:
+Move `claude-accounts.json` to the Mac. It contains no login tokens or chat transcripts. On the Mac, run this in the project folder, before or after the setup above:
 
 ```bash
-npm install
-npm run build
 node scripts/transfer-accounts.mjs import ~/Downloads/claude-accounts.json
-npm start
 ```
 
-Open <http://localhost:4777>. Use each account's **Sign in for usage** action once on the Mac; Claude Code stores macOS logins in Keychain. **Open Claude Code** starts a Terminal session with that account's `CLAUDE_CONFIG_DIR`. **Open Claude Desktop** starts a separate `--user-data-dir` profile for each Claude account; sign in to each Desktop profile once and start a local Code chat so the dashboard can discover its session folder. Local Claude Code projects, skills, commands, agents and plugins then sync between the accounts on that Mac.
+Use each account's **Sign in for usage** action once on the Mac; Claude Code stores macOS logins in the Keychain. **Open Claude Code** starts a Terminal session with that account's `CLAUDE_CONFIG_DIR`. **Open Claude Desktop** opens a Claude of its own for each account; sign in to each once and start a local Code chat so the dashboard can discover its session folder. All of them are the same app for macOS, so the Dock and Spotlight only bring back one that is already open: open the others from the dashboard. Local Claude Code projects, skills, commands, agents and plugins then sync between the accounts on that Mac.
 
 The account manifest recreates your account list. Windows chat files remain on Windows unless you transfer those files separately; the dashboard does not copy local transcripts between computers. Claude.ai chats belong to the signed-in Claude account and appear through Claude itself.
 
@@ -95,22 +106,22 @@ On Windows, [scripts/claude-work.cmd](scripts/claude-work.cmd) launches Claude D
 
 ## Claude Desktop accounts
 
-Every Claude Desktop profile on this computer keeps the same local Code chats: new chats, later messages, names, stars, archive state, and the sidebar groups with their order. On Windows these are Personal, Work and every profile under `%LOCALAPPDATA%\ClaudeProfiles`. It happens by itself while the dashboard runs: about every ten seconds (once a minute for a chat that keeps changing), right after a Claude window closes, and before a launcher opens one. The latest change counts, whichever account it was made in. Set `DESKTOP_AUTO_SYNC=0` to turn it off.
+Every Claude Desktop profile on this computer keeps the same local Code chats: new chats, later messages, names, stars, archive state, and the sidebar groups with their order. These are Personal and every profile under `%LOCALAPPDATA%\ClaudeProfiles` (Windows) or `~/Library/Application Support/ClaudeProfiles` (Mac). It happens by itself while the dashboard runs: about every ten seconds (once a minute for a chat that keeps changing), right after a Claude window closes, and before a launcher opens one. The latest change counts, whichever account it was made in. Set `DESKTOP_AUTO_SYNC=0` to turn it off.
 
-Claude Desktop reads its chats and sidebar only while it starts. An open window therefore does not show what changed in other accounts until its next start. Its row in the dashboard says how many changes are waiting and offers **Restart window** (Windows). The restart waits until the window has saved everything and is refused while a chat is working; terminals, previews and scheduled prompts in that window stop.
+Claude Desktop reads its chats and sidebar only while it starts. An open window therefore does not show what changed in other accounts until its next start. Its row in the dashboard says how many changes are waiting and offers **Restart window**. The restart waits until the window has saved everything and is refused while a chat is working; terminals, previews and scheduled prompts in that window stop.
 
 - A chat that was continued separately in two accounts is kept twice: the older version becomes a chat of its own, named like *Fix login (work branch)*.
 - A chat whose worktree was removed still goes on: Claude makes a new worktree from its branch or uses the project folder, and the dashboard makes sure that the conversation comes along in every account. It also corrects chats that Claude would refuse to open because another chat or folder already uses their worktree or branch. Claude's own list of worktrees can only be corrected while that window is closed.
 - A chat without a group joins the group of the other chats from the same folder. Scratch chats go into **General**, chats from the VS Code extension into a group named after their folder. A chat you take out of its group stays out.
 - Before the dashboard replaces the settings or sidebar of a profile, or undoes something in a chat record, it saves a copy in `~/.claude-usage-sync/backups`. Copies of chat records are removed after 30 days; deleted chats go to `~/.claude-usage-sync/trash`.
-- The sidebar of a profile is written only while its window is closed, including the tray icon. This uses undocumented Claude storage and may need an update when Claude changes its format. The approach adapts [claude-desktop-session-sync](https://github.com/RasmusKD/claude-desktop-session-sync); see [third-party notices](THIRD_PARTY_NOTICES.md).
+- The sidebar of a profile is written only while its window is closed, including the tray icon (on a Mac: only after Cmd+Q, a closed window is not enough). This uses undocumented Claude storage and may need an update when Claude changes its format. The approach adapts [claude-desktop-session-sync](https://github.com/RasmusKD/claude-desktop-session-sync); see [third-party notices](THIRD_PARTY_NOTICES.md).
 - Do not work on one chat in two windows at the same time. Cloud chats, connectors and Customize plugins belong to each Claude account and are not copied.
 
 ## Share local Claude Code chats
 
 *Sync all accounts* in an account's ⋮ menu links its `projects` folder to the local Claude Code transcripts of the first account, so `/resume` finds the same chats everywhere. This also happens by itself every 15 minutes. **Share Personal chats here** does it for one account.
 
-On Windows, the dashboard reads Claude Desktop's local `main.log` cycle-health events to mark chats that stopped at a usage limit. It matches Desktop session IDs to Claude Code session IDs and clears the paused state after the reset or a healthy cycle. This depends on Claude's current log format; when that format changes, chat state falls back to the ordinary session status. Claude Code login data identifies a Team plan but does not disclose whether its seat is Standard or Premium. The dashboard shows `Team (seat unknown)` until you confirm Standard or Premium from the account menu. Confirm the tier with your organization admin; this label is only local dashboard metadata.
+The dashboard reads Claude Desktop's local `main.log` cycle-health events to mark chats that stopped at a usage limit. It matches Desktop session IDs to Claude Code session IDs and clears the paused state after the reset or a healthy cycle. This depends on Claude's current log format; when that format changes, chat state falls back to the ordinary session status. Claude Code login data identifies a Team plan but does not disclose whether its seat is Standard or Premium. The dashboard shows `Team (seat unknown)` until you confirm Standard or Premium from the account menu. Confirm the tier with your organization admin; this label is only local dashboard metadata.
 
 Remote Control belongs to the signed-in Claude Code account. To connect every new Work session automatically, set `remoteControlAtStartup` to `true` in `~/.claude-work/settings.json`. Personal and Work create separate remote sessions; switching accounts does not transfer an active Remote Control connection.
 
@@ -134,7 +145,7 @@ These actions need the dashboard to run directly on the computer with Claude Cod
 | `ALLOWED_HOSTS` | | Extra host names allowed, comma separated (to open it from another device) |
 | `ALLOW_ANY_HOST` | off | `1` accepts any host name. Only on a network you trust |
 | `ACCOUNT_AUTO_SYNC` | on | `0` stops the 15-minute automatic account sync. It links every account's `projects` folder to the first account's (shared Claude Code chats) and copies missing skills, commands, agents, plugins and marketplaces between all accounts. It never overwrites or deletes. Run it on demand from an account's ⋮ menu → *Sync all accounts* |
-| `DASHBOARD_NO_REFRESH` | off | `1` stops the dashboard renewing expired Claude Code logins. By default it uses the stored refresh token (like Claude Code does) and writes the new tokens back to that folder's `.credentials.json` |
+| `DASHBOARD_NO_REFRESH` | off | `1` stops the dashboard renewing expired Claude Code logins. By default it uses the stored refresh token (like Claude Code does) and writes the new tokens back to where Claude Code keeps them: that folder's `.credentials.json`, or its Keychain entry on a Mac |
 | `DASHBOARD_TOKEN` | unset | Shared secret for everything that changes something (add/delete account, sign-in, sync). Send as `X-Dashboard-Token` or `Authorization: Bearer`, or open `/?token=...` once to set a cookie. Without it, other devices can only look: changes are accepted from the computer the dashboard runs on (not through a proxy like Tailscale or Caddy), and with `ALLOW_ANY_HOST=1` from nowhere. Docker cannot tell devices apart, so there everyone who reaches the port can change the account list |
 | `DASHBOARD_SYNC_STATE_DIR` | `<DATA_DIR or home>/.claude-usage-sync` | Where the state of the sync, its backups and deleted chats are kept |
 | `NO_OPEN` | off | `1` stops it opening the browser on start |
@@ -155,9 +166,9 @@ npm test            # node:test over server/*.test.js and src/lib/lib.test.mjs (
 npm run test:coverage
 ```
 
-GitHub Actions (`.github/workflows/ci.yml`) runs typecheck, lint and tests on pushes to `main` and on pull requests.
+GitHub Actions (`.github/workflows/ci.yml`) runs typecheck, lint and tests on Linux and macOS, for pushes to `main` and for pull requests.
 `classic-level` (native, only for the sidebar groups of Claude Desktop) is an optional dependency; the server and Docker image run without it.
-Windows launchers write logs to `data/` (`dashboard-watchdog.log`, `dashboard-server.log`, `launcher.log`). The watchdog honors `PORT`.
+Windows launchers write logs to `data/` (`dashboard-watchdog.log`, `dashboard-server.log`, `launcher.log`), the background service on a Mac too (`dashboard-server.log`, `dashboard-server-error.log`). The watchdog honors `PORT`.
 
 ## How it works, and what to know
 
@@ -165,7 +176,7 @@ Windows launchers write logs to `data/` (`dashboard-watchdog.log`, `dashboard-se
   Tokens never reach the browser.
 - It uses an **unofficial, undocumented endpoint** (the one Claude Code's `/usage` uses). It can
   change or stop working without notice. If the format changes, the card shows the raw response.
-- An expired login is renewed the way Claude Code does it and written back to its file. `DASHBOARD_NO_REFRESH=1`
+- An expired login is renewed the way Claude Code does it and written back to its file, on a Mac to its Keychain entry. `DASHBOARD_NO_REFRESH=1`
   turns that off, and a file that cannot be written (Docker) is left alone.
 - If a card asks you to sign in, choose **Sign in for usage** on it (Windows and macOS) and complete the sign-in in the new window; the dashboard checks again automatically. Elsewhere, open Claude Code with that account once. Desktop sign-in and Claude Code usage login are separate.
 - History starts when you first run the dashboard and grows while it is running. The latest
