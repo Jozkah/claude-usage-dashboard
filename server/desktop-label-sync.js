@@ -164,7 +164,11 @@ function readProfile(profile) {
         if (!/^local_[0-9a-f-]+\.json$/i.test(file)) continue;
         const filename = path.join(leaf, file);
         let value;
-        try { value = JSON.parse(fs.readFileSync(filename, 'utf8')); }
+        try {
+          const full = JSON.parse(fs.readFileSync(filename, 'utf8'));
+          value = Object.fromEntries(['cliSessionId', 'sessionId', 'title', 'originCwd', 'cwd', 'adoptedFrom']
+            .filter((field) => Object.hasOwn(full, field)).map((field) => [field, full[field]]));
+        }
         catch (error) { if (error instanceof SyntaxError) continue; throw error; }
         const ids = [...new Set([value.cliSessionId, value.sessionId].filter(Boolean))];
         if (!ids.length) continue;
@@ -252,8 +256,10 @@ function syncDesktopTitles(profiles, targets = profiles, stateDir, sourceProfile
     for (const record of peers) {
       if (record.value.title === newest.value.title) continue;
       if (!targetFiles.has(record.filename)) { allUpdated = false; continue; }
+      const full = JSON.parse(fs.readFileSync(record.filename, 'utf8'));
+      full.title = newest.value.title;
+      writeWithBackup(record.filename, full, stateDir);
       record.value.title = newest.value.title;
-      writeWithBackup(record.filename, record.value, stateDir);
       titles++;
     }
     // Only advance the baseline once every peer carries the title; otherwise a pending peer would look "renamed".

@@ -314,6 +314,41 @@ export function repairEmptyDesktopSessionRecords(personalProfile, workProfile, {
   return repaired;
 }
 
+// Call only while target Desktop is closed. A truncated or zero-filled pointer
+// blocks normal copying because the filename still exists in that profile.
+/** @param {string} sourceProfile @param {string} targetProfile @param {{ errors?: any[], stateDir?: string }} [options] */
+export function repairInvalidDesktopSessionRecords(sourceProfile, targetProfile, { errors, stateDir } = {}) {
+  const source = profileFiles(sourceProfile);
+  const target = profileFiles(targetProfile);
+  let repaired = 0;
+  for (const [name, targetFile] of target) {
+    const sourceFile = source.get(name);
+    if (!sourceFile) continue;
+    let invalid = false;
+    try { JSON.parse(fs.readFileSync(targetFile, 'utf8')); }
+    catch (error) { if (error instanceof SyntaxError) invalid = true; else { recordError({ errors }, targetFile, error); continue; } }
+    if (!invalid) continue;
+    const temp = `${targetFile}.sync-${crypto.randomUUID()}.tmp`;
+    try {
+      const sourceBefore = fs.statSync(sourceFile);
+      const targetBefore = fs.statSync(targetFile);
+      const record = JSON.parse(fs.readFileSync(sourceFile, 'utf8'));
+      if (record.sessionId !== name.slice(0, -5) ||
+          !/^[0-9a-f-]{36}$/i.test(record.cliSessionId || '') ||
+          !(Number(record.completedTurns) > 0)) continue;
+      fs.copyFileSync(sourceFile, temp, fs.constants.COPYFILE_EXCL);
+      if (!unchanged(sourceBefore, fs.statSync(sourceFile)) ||
+          !unchanged(targetBefore, fs.statSync(targetFile))) continue;
+      JSON.parse(fs.readFileSync(temp, 'utf8'));
+      createBackup(targetFile, 'invalid', { stateDir });
+      fs.renameSync(temp, targetFile);
+      repaired++;
+    } catch (error) { recordError({ errors }, targetFile, error); }
+    finally { fs.rmSync(temp, { force: true }); }
+  }
+  return repaired;
+}
+
 // Call only while target Desktop profile is closed. A pointer with fewer turns
 // can keep showing an incomplete transcript even when both profiles share JSONL.
 /** @param {string} personalProfile @param {string} workProfile @param {{ targetProfile?: string, errors?: any[], stateDir?: string, preferLatestTranscript?: boolean }} [options] */
@@ -363,6 +398,71 @@ export function repairStaleDesktopSessionRecords(personalProfile, workProfile, {
     }
   }
   return repaired;
+}
+
+// Two Desktop instances can resume the same sidebar session into different CLI
+// transcripts. Preserve every transcript before changing the closed profile's
+// sidebar pointer. An open target is never safe to edit: Desktop caches it.
+/** @param {Record<string, string>} profiles @param {string} targetId @param {{ errors?: any[], stateDir?: string }} [options] */
+export function repairDivergentDesktopSessions(profiles, targetId, { errors, stateDir } = {}) {
+  const targetProfile = profiles[targetId];
+  if (!targetProfile) throw new Error(`Unknown Desktop profile: ${targetId}`);
+  const maps = Object.fromEntries(Object.entries(profiles).map(([id, profile]) => [id, profileFiles(profile)]));
+  let branches = 0;
+  let updated = 0;
+  for (const [name, targetFile] of maps[targetId]) {
+    const variants = [];
+    for (const [id, files] of Object.entries(maps)) {
+      const file = files.get(name);
+      if (!file) continue;
+      try {
+        const record = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (record.sessionId !== name.slice(0, -5) ||
+            !/^[0-9a-f-]{36}$/i.test(record.cliSessionId || '') ||
+            !(Number(record.completedTurns) > 0) ||
+            !Number.isFinite(Number(record.lastActivityAt))) continue;
+        variants.push({ id, file, record, stat: fs.statSync(file) });
+      } catch (error) { recordError({ errors }, file, error); }
+    }
+    if (new Set(variants.map(({ record }) => record.cliSessionId)).size < 2) continue;
+    variants.sort((a, b) => Number(b.record.lastActivityAt) - Number(a.record.lastActivityAt) ||
+      (a.id === 'personal' ? -1 : b.id === 'personal' ? 1 : a.id.localeCompare(b.id)));
+    const chosen = variants[0];
+    const target = variants.find(({ id }) => id === targetId);
+    if (!target) continue;
+    // A branch pointer is deterministic. A second pass cannot create duplicates.
+    let preserved = true;
+    for (const variant of variants.filter(({ record }) => record.cliSessionId !== chosen.record.cliSessionId)) {
+      const branchName = `local_${variant.record.cliSessionId}.json`;
+      const branchFile = path.join(path.dirname(targetFile), branchName);
+      try {
+        if (fs.existsSync(branchFile)) {
+          if (JSON.parse(fs.readFileSync(branchFile, 'utf8')).cliSessionId !== variant.record.cliSessionId) {
+            throw new Error('Branch pointer already points to another transcript.');
+          }
+          continue;
+        }
+        const branch = { ...variant.record, sessionId: branchName.slice(0, -5),
+          title: `${variant.record.title || chosen.record.title || 'Untitled session'} (${variant.id} branch)`,
+          titleSetAtMs: Date.now() };
+        if (!unchanged(variant.stat, fs.statSync(variant.file))) { preserved = false; continue; }
+        fs.writeFileSync(branchFile, JSON.stringify(branch), { flag: 'wx' });
+        branches++;
+      } catch (error) { preserved = false; recordError({ errors }, branchFile, error); }
+    }
+    if (!preserved || target.record.cliSessionId === chosen.record.cliSessionId) continue;
+    const temp = `${targetFile}.sync-${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(chosen.record), { flag: 'wx' });
+      if (!unchanged(chosen.stat, fs.statSync(chosen.file)) ||
+          !unchanged(target.stat, fs.statSync(targetFile))) continue;
+      createBackup(targetFile, 'divergent', { stateDir });
+      fs.renameSync(temp, targetFile);
+      updated++;
+    } catch (error) { recordError({ errors }, targetFile, error); }
+    finally { fs.rmSync(temp, { force: true }); }
+  }
+  return { branches, updated };
 }
 
 // Call only while this profile is closed; Desktop otherwise rewrites records
@@ -419,8 +519,9 @@ export function reconcileWorkSessionRecords(personalProfile, workProfile, { erro
       if (typeof personalRecord.isArchived === 'boolean') merged.isArchived = personalRecord.isArchived;
       const personalTurns = Number(personalRecord.completedTurns) || 0;
       const workTurns = Number(workRecord.completedTurns) || 0;
-      if (personalTurns > workTurns || (personalTurns === workTurns &&
-          Number(personalRecord.lastActivityAt) > Number(workRecord.lastActivityAt))) {
+      if (personalRecord.cliSessionId === workRecord.cliSessionId &&
+          (personalTurns > workTurns || (personalTurns === workTurns &&
+          Number(personalRecord.lastActivityAt) > Number(workRecord.lastActivityAt)))) {
         for (const field of ['completedTurns', 'lastActivityAt', 'lastAssistantUuid',
           'postTurnSummary', 'postTurnSummaryFor', 'latestUserFrameAt']) {
           if (field in personalRecord) merged[field] = personalRecord[field];
@@ -482,4 +583,30 @@ export function findWindowsDesktopProfiles(local = process.env.LOCALAPPDATA || p
     }
   }
   throw new Error('Personal Claude Desktop profile was not found.');
+}
+
+export function findMacDesktopProfiles(home = os.homedir()) {
+  const support = path.join(home, 'Library', 'Application Support');
+  const personal = path.join(support, 'Claude');
+  const profiles = fs.existsSync(path.join(personal, 'claude-code-sessions')) ? { personal } : {};
+  const extras = path.join(support, 'ClaudeProfiles');
+  if (!fs.existsSync(extras)) return profiles;
+  for (const entry of fs.readdirSync(extras, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const id = entry.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    if (!id || Object.hasOwn(profiles, id)) continue;
+    const profile = path.join(extras, entry.name);
+    try { sessionLeaves(profile); profiles[id] = profile; }
+    catch (error) {
+      if (error.code !== 'NO_SESSION_FOLDER') console.warn(`Skipping Desktop profile ${profile}: ${error.message}`);
+    }
+  }
+  return profiles;
+}
+
+/** @param {{ platform?: NodeJS.Platform, home?: string, local?: string }} [options] */
+export function findDesktopProfiles({ platform = process.platform, home = os.homedir(), local } = {}) {
+  if (platform === 'win32') return findWindowsDesktopProfiles(local);
+  if (platform === 'darwin') return findMacDesktopProfiles(home);
+  throw new Error('Desktop session sync currently supports Windows and macOS.');
 }

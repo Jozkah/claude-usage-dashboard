@@ -35,6 +35,29 @@ npm start          # http://localhost:4777
 
 On Windows, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-windows.ps1` once after building. It adds a Dashboard Desktop shortcut and starts the background sync service at sign-in. The background launcher keeps the browser closed; open <http://localhost:4777> when needed. `scripts/open-dashboard.ps1` starts the service and opens the browser.
 
+### Move account setup to a Mac
+
+On the Windows computer, export account names, provider choices, seat labels and home-relative folder names:
+
+```powershell
+node scripts/transfer-accounts.mjs export "$env:USERPROFILE\Desktop\claude-accounts.json"
+```
+
+Move `claude-accounts.json` to the Mac. It contains no login tokens or chat transcripts. On the Mac, install Node.js 20 or newer, clone this repository, then run:
+
+```bash
+npm install
+npm run build
+node scripts/transfer-accounts.mjs import ~/Downloads/claude-accounts.json
+npm start
+```
+
+Open <http://localhost:4777>. Use each account's **Sign in for usage** action once on the Mac; Claude Code stores macOS logins in Keychain. **Open Claude Code** starts a Terminal session with that account's `CLAUDE_CONFIG_DIR`. **Open Claude Desktop** starts a separate `--user-data-dir` profile for each Claude account; sign in to each Desktop profile once and start a local Code chat so the dashboard can discover its session folder. Local Claude Code projects, skills, commands, agents and plugins then sync between the accounts on that Mac.
+
+The account manifest recreates your account list. Windows chat files remain on Windows unless you transfer those files separately; the dashboard does not copy local transcripts between computers. Claude.ai chats belong to the signed-in Claude account and appear through Claude itself.
+
+When two Desktop profiles resume one local chat into different Claude Code transcripts, the background sync preserves the older transcript as a separate branch and updates the shared chat pointer after each target Desktop profile closes. Claude Desktop keeps open chats in memory, so a second open native pane may show older messages until that profile is reopened.
+
 ## Run it in Docker
 
 ```bash
@@ -110,7 +133,7 @@ This action needs dashboard running directly on same computer as Claude Code. It
 | `DASHBOARD_TOKEN` | unset | Shared secret for mutating routes (add/delete account, sign-in, sync). Send as `X-Dashboard-Token` or `Authorization: Bearer`, or open `/?token=...` once to set a cookie. With `ALLOW_ANY_HOST=1` and no token, those routes return 403 |
 | `DASHBOARD_SYNC_STATE_DIR` | `<DATA_DIR or home>/.claude-usage-sync` | Where sync baselines and state are kept |
 | `NO_OPEN` | off | `1` stops it opening the browser on start |
-| `DESKTOP_AUTO_SYNC` | on for direct Windows installs | `0` disables automatic copying of new local Desktop session records |
+| `DESKTOP_AUTO_SYNC` | on for direct Windows and macOS installs | `0` disables automatic copying of new local Desktop session records |
 
 Security: the server checks the `Host` and `Origin` headers so other web pages cannot read your usage. `ALLOW_ANY_HOST=1` switches the Host check off, so only use it on a trusted network. In Docker keep the published port on loopback (`127.0.0.1:4777:4777`, as in `docker-compose.yml`). The image listens on `0.0.0.0` inside the container, so a bare `docker run -p 4777:4777` exposes it to your network.
 

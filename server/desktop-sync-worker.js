@@ -11,9 +11,9 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { createProfileAutoOpen } from './profile-auto-open.js';
 import { importVscodeChats } from './vscode-chat-import.js';
 import { linkScratchWorkspaces } from './scratch-links.js';
-import { findWindowsDesktopProfiles, syncDesktopSessionRecordsMany, repairEmptyDesktopSessionRecords, repairStaleDesktopSessionRecords, alignDesktopSessionBranches, reconcileWorkSessionRecords } from './desktop-chat-sync.js';
+import { findDesktopProfiles, syncDesktopSessionRecordsMany, repairEmptyDesktopSessionRecords, repairInvalidDesktopSessionRecords, repairStaleDesktopSessionRecords, repairDivergentDesktopSessions, alignDesktopSessionBranches, reconcileWorkSessionRecords } from './desktop-chat-sync.js';
 import { syncMergedDesktopLabelsMany } from './desktop-label-sync.js';
-import { parseDesktopProcessState } from './desktop-process-state.js';
+import { parseDesktopProcessState, parseDesktopProcessPaths } from './desktop-process-state.js';
 
 const { auto, DESKTOP_SYNC_MS, LABEL_CHECK_MS } = workerData;
 
@@ -39,14 +39,37 @@ let syncedDuringClosure = false;
 const publish = () => parentPort.postMessage({ type: 'status', desktop: desktopSyncStatus, labels: labelSyncStatus });
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-function desktopProfileState(profiles = findWindowsDesktopProfiles()) {
+function desktopProfileState(profiles = findDesktopProfiles()) {
+  if (process.platform === 'darwin') {
+    return new Promise((resolve, reject) => {
+      execFile('ps', ['-axo', 'command='], { encoding: 'utf8', timeout: 10000 }, (error, stdout) => {
+        if (error) return reject(error);
+        // macOS does not expose a reliable per-profile user-data-dir through ps.
+        // Defer all profile writes while any Claude Desktop main process runs.
+        const running = String(stdout).split(/\r?\n/).some((line) => /Claude\.app\/Contents\/MacOS\/Claude(?:\s|$)/.test(line));
+        resolve(Object.fromEntries(Object.keys(profiles).map((id) => [id, running])));
+      });
+    });
+  }
   const script = "@(Get-CimInstance Win32_Process -Filter \"Name = 'Claude.exe'\" | " +
     "Where-Object { $_.CommandLine -notmatch '--type=' } | " +
     'Select-Object ExecutablePath,CommandLine) | ConvertTo-Json -Compress';
   return new Promise((resolve, reject) => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
       { encoding: 'utf8', timeout: 10000, windowsHide: true }, (error, stdout) => {
-        if (error) return reject(error);
+      if (error) {
+        const fallback = '@(Get-Process -Name Claude -ErrorAction SilentlyContinue | Select-Object Path) | ConvertTo-Json -Compress';
+        execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', fallback],
+          { encoding: 'utf8', timeout: 10000, windowsHide: true }, (fallbackError, fallbackOutput) => {
+            if (fallbackError) return reject(error);
+            try {
+              const output = String(fallbackOutput).trim();
+              const processes = output ? JSON.parse(output) : [];
+              resolve(parseDesktopProcessPaths(profiles, Array.isArray(processes) ? processes : [processes]));
+            } catch (e) { reject(e); }
+          });
+        return;
+      }
         try {
           const output = String(stdout).trim();
           const processes = output ? JSON.parse(output) : [];
@@ -70,10 +93,10 @@ function importVscodeIntoDesktop(profiles) {
 
 function syncNewDesktopRecords() {
   try {
-    const profiles = findWindowsDesktopProfiles();
+    const profiles = findDesktopProfiles();
     importVscodeIntoDesktop(profiles);
     const result = syncDesktopSessionRecordsMany(profiles, { minAgeMs: 2000, inspectConflicts: false });
-    const scratch = linkScratchWorkspaces(profiles);
+    const scratch = process.platform === 'win32' ? linkScratchWorkspaces(profiles) : { linked: 0, created: 0 };
     if (scratch.linked || scratch.created) console.log(`Desktop scratch folders: ${scratch.linked} linked, ${scratch.created} created`);
     const copied = { ...desktopSyncStatus.copied };
     for (const [id, count] of Object.entries(result.copied)) copied[id] = (copied[id] || 0) + count;
@@ -89,7 +112,7 @@ function syncNewDesktopRecords() {
 // Same as the timer sync, but reports errors to the caller and always runs (no minimum file age).
 function runManualDesktopSync() {
   try {
-    const profiles = findWindowsDesktopProfiles();
+    const profiles = findDesktopProfiles();
     importVscodeIntoDesktop(profiles);
     const result = syncDesktopSessionRecordsMany(profiles);
     const copied = { ...desktopSyncStatus.copied };
@@ -106,11 +129,10 @@ function runManualDesktopSync() {
 async function syncClosedDesktopLabels() {
   if (labelSyncBusy) return;
   try {
-    const profiles = findWindowsDesktopProfiles();
+    const profiles = findDesktopProfiles();
     const ids = Object.keys(profiles);
     if (ids.length < 2) return;
     const running = await desktopProfileState(profiles);
-    autoOpenProfiles(running);
     for (const profile of ids) {
       if (running[profile]) {
         profileClosedChecks[profile] = 0;
@@ -118,9 +140,11 @@ async function syncClosedDesktopLabels() {
     }
     for (const profile of ids) {
       if (profileClosedChecks[profile] < 2) continue;
+      const divergence = repairDivergentDesktopSessions(profiles, profile);
       let repaired = 0;
       let staleRepaired = 0;
       for (const source of ids.filter((id) => id !== profile)) {
+        repaired += repairInvalidDesktopSessionRecords(profiles[source], profiles[profile]);
         repaired += repairEmptyDesktopSessionRecords(profiles[source], profiles[profile], { targetProfile: 'work' });
         staleRepaired += repairStaleDesktopSessionRecords(profiles[source], profiles[profile],
           { targetProfile: 'work', preferLatestTranscript: true });
@@ -128,9 +152,9 @@ async function syncClosedDesktopLabels() {
       const reconciled = profile !== 'personal'
         ? reconcileWorkSessionRecords(profiles.personal, profiles[profile]) : 0;
       const branchesAligned = alignDesktopSessionBranches(profiles[profile]);
-      desktopSyncStatus = { ...desktopSyncStatus, repaired: desktopSyncStatus.repaired + repaired + staleRepaired,
+      desktopSyncStatus = { ...desktopSyncStatus, repaired: desktopSyncStatus.repaired + repaired + staleRepaired + divergence.updated,
         branchesAligned: desktopSyncStatus.branchesAligned + branchesAligned };
-      if (repaired || staleRepaired || reconciled || branchesAligned) console.log(`Desktop ${profile}: repaired ${repaired} empty chats, ${staleRepaired} stale chats, reconciled ${reconciled} chats, aligned ${branchesAligned} branches`);
+      if (repaired || staleRepaired || divergence.branches || divergence.updated || reconciled || branchesAligned) console.log(`Desktop ${profile}: repaired ${repaired} empty chats, ${staleRepaired} stale chats, preserved ${divergence.branches} transcript branches, updated ${divergence.updated} divergent chats, reconciled ${reconciled} chats, aligned ${branchesAligned} branches`);
     }
     const open = ids.filter((id) => running[id]);
     if (open.length) {
@@ -143,6 +167,10 @@ async function syncClosedDesktopLabels() {
         labelSyncStatus = { enabled: true, lastRun: Date.now(), lastError: null, waiting: true, skippedScopes: result.skippedScopes || [] };
         if (result.updated) console.log(`Desktop labels: synced ${targets.join(', ')}`);
       } else labelSyncStatus = { ...labelSyncStatus, waiting: true };
+      // Reopen only after every closed target has had its pointer and label repair.
+      if (process.platform === 'win32' && ids.filter((id) => !running[id]).every((id) => profileClosedChecks[id] >= 2)) {
+        autoOpenProfiles(running);
+      }
       return;
     }
     if (++closedChecks < 2 || syncedDuringClosure) return;
@@ -167,7 +195,7 @@ async function runManualLabelSync() {
   if (labelSyncBusy) return { ok: false, status: 409, error: 'Desktop label sync is already running.' };
   labelSyncBusy = true;
   try {
-    const profiles = findWindowsDesktopProfiles();
+    const profiles = findDesktopProfiles();
     if (Object.values(await desktopProfileState(profiles)).some(Boolean)) {
       return { ok: false, status: 409, error: 'Fully quit every Claude Desktop instance, including tray icons, then retry.' };
     }
@@ -190,20 +218,9 @@ parentPort.on('message', async (msg) => {
 });
 
 publish();
-// Sample profile state early: the 30 s label check alone can miss a Personal Claude opened right after the dashboard starts.
-let autoOpenError = null;
-async function observeProfilesForAutoOpen() {
-  try {
-    autoOpenProfiles(await desktopProfileState(findWindowsDesktopProfiles()));
-    autoOpenError = null;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message !== autoOpenError) console.warn(`Desktop auto-open: ${message}`);
-    autoOpenError = message;
-  }
-}
 if (auto) {
-  setTimeout(observeProfilesForAutoOpen, 2000);
+  setTimeout(syncClosedDesktopLabels, 2000);
+  setTimeout(syncClosedDesktopLabels, 15000);
   setTimeout(syncNewDesktopRecords, 1000);
   setInterval(syncNewDesktopRecords, DESKTOP_SYNC_MS);
   setInterval(syncClosedDesktopLabels, LABEL_CHECK_MS);

@@ -84,7 +84,7 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
   const [open, setOpen] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const needsLogin = ['no_login', 'expired'].includes(a.authStatus ?? a.status);
+  const needsLogin = a.provider !== 'cursor' && ['no_login', 'expired'].includes(a.authStatus ?? a.status);
 
   const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null);
   const cancelPress = () => { if (press.current) { clearTimeout(press.current.timer); press.current = null; } };
@@ -180,7 +180,7 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
         <div className="mt-4 flex gap-3 rounded-xl bg-warn/10 p-4">
           <div className="grid size-9 shrink-0 place-items-center rounded-[10px] bg-warn/15 text-warn"><Icon className="size-4" /></div>
           <div className="min-w-0">
-            <div className="text-sm font-semibold">{a.status === 'no_login' ? 'CLI usage login missing' : a.status === 'expired' ? 'Login expired' : 'Can’t read usage'}</div>
+            <div className="text-sm font-semibold">{a.provider === 'cursor' && a.status === 'no_login' ? 'API key required' : a.provider === 'cursor' && a.status === 'expired' ? 'API key rejected' : a.status === 'no_login' ? 'CLI usage login missing' : a.status === 'expired' ? 'Login expired' : 'Can’t read usage'}</div>
             <p className="mt-0.5 text-[13px] text-muted-fg">{message}</p>
             {loginButton}
           </div>

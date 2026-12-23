@@ -27,7 +27,8 @@ import { visibleUsageWindows } from './plan-limits.js';
 import { nextUsagePollAt } from './usage-schedule.js';
 import { activeSessionState } from './session-activity.js';
 import { shareLocalChats } from './chat-sharing.js';
-import { findWindowsDesktopProfiles } from './desktop-chat-sync.js';
+import { findDesktopProfiles } from './desktop-chat-sync.js';
+import { macDesktopDataDir, openMacTerminal } from './mac-launch.js';
 import { desktopLabelSyncStatus } from './desktop-label-sync.js';
 import { syncCodeSetup } from './code-setup-sync.js';
 import { syncAllAccounts } from './account-sync.js';
@@ -74,7 +75,7 @@ const USAGE_SNAPSHOT_FILE = path.join(DATA_DIR, '.claude-usage-latest.json');
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const CACHE_MS = 55 * 1000;
 const DESKTOP_SYNC_MS = 10 * 1000;
-const DESKTOP_AUTO_SYNC = process.platform === 'win32' && !MOCK && !ACCOUNTS_DIR && process.env.DESKTOP_AUTO_SYNC !== '0';
+const DESKTOP_AUTO_SYNC = ['win32', 'darwin'].includes(process.platform) && !MOCK && !ACCOUNTS_DIR && process.env.DESKTOP_AUTO_SYNC !== '0';
 let desktopSyncStatus = { enabled: DESKTOP_AUTO_SYNC, lastRun: null, lastError: null, copied: {}, deleted: 0, repaired: 0, branchesAligned: 0 };
 let labelSyncStatus = { enabled: DESKTOP_AUTO_SYNC, lastRun: null, lastError: null, waiting: false, skippedScopes: [] };
 
@@ -607,8 +608,8 @@ async function handler(req, res) {
       const statuses = await Promise.all(accounts.map((a, i) => getStatus(a, i, force)));
       // sessions: async, cached 3 s per config folder; usage is cached longer
       let profiles = {};
-      if (process.platform === 'win32' && !MOCK) {
-        try { profiles = findWindowsDesktopProfiles(); } catch { /* Desktop not installed */ }
+      if (['win32', 'darwin'].includes(process.platform) && !MOCK) {
+        try { profiles = findDesktopProfiles(); } catch { /* Desktop not installed */ }
       }
       const pausedFor = (account) => {
         if (account.provider) return new Map();
@@ -710,8 +711,8 @@ async function handler(req, res) {
 
     if (req.method === 'POST' && /^\/api\/accounts\/[^/]+\/login$/.test(url.pathname)) {
       if (blocked(req, res)) return;
-      if (MOCK || ACCOUNTS_DIR || process.platform !== 'win32') {
-        return sendJson(res, 400, { error: 'Sign-in launcher requires a direct Windows installation.' });
+      if (MOCK || ACCOUNTS_DIR || !['win32', 'darwin'].includes(process.platform)) {
+        return sendJson(res, 400, { error: 'Sign-in launcher requires a direct Windows or macOS installation.' });
       }
       const id = decodeId(url.pathname.split('/')[3]);
       const account = loadAccounts().find((candidate) => candidate.id === id);
@@ -725,10 +726,13 @@ async function handler(req, res) {
       try {
         const cliProv = isCliProvider(account.provider) ? CLI_PROVIDERS[account.provider] : null;
         if (cliProv && !cliProv.login) { loginStartedAt.delete(id); return sendJson(res, 400, { error: `${cliProv.label} has no sign-in window. Set its API key in the dashboard server's environment instead.` }); }
-        const child = spawn('cmd.exe', ['/k', cliProv ? cliProv.login : 'claude auth login'], {
-          env: loginEnv({ ...process.env, ...(cliProv?.env ? { [cliProv.env]: configDir } : cliProv ? {} : { CLAUDE_CONFIG_DIR: configDir }) }),
-          detached: true, stdio: 'ignore', windowsHide: false,
-        });
+        const command = cliProv ? cliProv.login : 'claude auth login';
+        const child = process.platform === 'darwin'
+          ? openMacTerminal(command, configDir, cliProv?.env || 'CLAUDE_CONFIG_DIR')
+          : spawn('cmd.exe', ['/k', command], {
+            env: loginEnv({ ...process.env, ...(cliProv?.env ? { [cliProv.env]: configDir } : cliProv ? {} : { CLAUDE_CONFIG_DIR: configDir }) }),
+            detached: true, stdio: 'ignore', windowsHide: false,
+          });
         await new Promise((resolve, reject) => {
           child.once('spawn', resolve);
           child.once('error', reject);
@@ -806,8 +810,8 @@ async function handler(req, res) {
     }
 
     if (req.method === 'POST' && /^\/api\/accounts\/[^/]+\/open$/.test(url.pathname)) {
-      if (MOCK || ACCOUNTS_DIR || process.platform !== 'win32') {
-        return sendJson(res, 400, { error: 'Opening Claude requires a direct Windows installation.' });
+      if (MOCK || ACCOUNTS_DIR || !['win32', 'darwin'].includes(process.platform)) {
+        return sendJson(res, 400, { error: 'Opening Claude requires a direct Windows or macOS installation.' });
       }
       if (blocked(req, res)) return;
       const body = await parseJsonBody(req);
@@ -826,6 +830,13 @@ async function handler(req, res) {
       /** @type {[string, string[], import('node:child_process').SpawnOptions]} */
       let launch;
       if (body.kind === 'code') {
+        if (process.platform === 'darwin') {
+          const child = openMacTerminal(cliProv ? cliProv.command : 'claude', configDir, cliProv?.env || 'CLAUDE_CONFIG_DIR');
+          await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+          child.unref();
+          openStartedAt.set(key, Date.now());
+          return sendJson(res, 200, { ok: true });
+        }
         launch = ['cmd.exe', ['/k', cliProv ? cliProv.command : 'claude'], { env, cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide: false }];
       } else {
         const profile = desktopProfileFor(configDir, os.homedir());
@@ -833,7 +844,10 @@ async function handler(req, res) {
         const common = ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass'];
         /** @type {import('node:child_process').SpawnOptions} */
         const hidden = { env, detached: true, stdio: 'ignore', windowsHide: true };
-        launch = profile.kind === 'personal'
+        launch = process.platform === 'darwin'
+          ? ['open', ['-n', '-a', 'Claude', '--args', `--user-data-dir=${macDesktopDataDir(profile)}`],
+            { env, detached: true, stdio: 'ignore' }]
+          : profile.kind === 'personal'
           ? ['powershell.exe', [...common, '-Command',
             "$p = Get-AppxPackage -Name Claude | Select-Object -First 1; if (-not $p) { exit 1 }; Start-Process ('shell:AppsFolder\\' + $p.PackageFamilyName + '!Claude')"], hidden]
           : ['powershell.exe', [...common, '-File', path.join(__dirname, '..', 'scripts', 'launch-profile.ps1'), '-Name', profile.name], hidden];

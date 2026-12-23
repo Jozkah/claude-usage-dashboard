@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { listBackups } from './sync-support.js';
-import { syncDesktopSessionRecords, syncDesktopSessionRecordsMany, repairEmptyDesktopSessionRecords, repairStaleDesktopSessionRecords, alignDesktopSessionBranches, findWindowsDesktopProfiles, reconcileWorkSessionRecords, sessionLeaves, checkedOutBranch } from './desktop-chat-sync.js';
+import { syncDesktopSessionRecords, syncDesktopSessionRecordsMany, repairEmptyDesktopSessionRecords, repairInvalidDesktopSessionRecords, repairStaleDesktopSessionRecords, repairDivergentDesktopSessions, alignDesktopSessionBranches, findWindowsDesktopProfiles, findMacDesktopProfiles, findDesktopProfiles, reconcileWorkSessionRecords, sessionLeaves, checkedOutBranch } from './desktop-chat-sync.js';
 
 // Keep sync state out of the real home folder.
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-state-'));
@@ -54,13 +54,45 @@ test('respects minAgeMs and picks the active session folder among several', () =
 test('repair never overwrites when lastActivityAt is missing', () => {
   const { root, personal, work, p, w } = twoProfiles('claude-desktop-nan-');
   try {
-    const name = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b.json';
+    const name = 'local_44444444-4444-4444-8444-444444444444.json';
     const id = name.slice(0, -5);
     fs.writeFileSync(path.join(p, name), JSON.stringify({ sessionId: id,
-      cliSessionId: '26e615d1-a096-4913-ad43-707fa222f5eb', completedTurns: 4 }));
+      cliSessionId: '55555555-5555-4555-8555-555555555555', completedTurns: 4 }));
     fs.writeFileSync(path.join(w, name), JSON.stringify({ sessionId: id, lastActivityAt: 100 }));
     assert.equal(repairEmptyDesktopSessionRecords(personal, work), 0);
     assert.equal(repairStaleDesktopSessionRecords(personal, work), 0);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('discovers signed-in macOS Desktop profiles without including empty profiles', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-mac-profiles-'));
+  try {
+    const support = path.join(home, 'Library', 'Application Support');
+    const personal = path.join(support, 'Claude');
+    const work = path.join(support, 'ClaudeProfiles', 'Work');
+    const empty = path.join(support, 'ClaudeProfiles', 'Empty');
+    for (const profile of [personal, work]) {
+      fs.mkdirSync(path.join(profile, 'claude-code-sessions', 'account', 'device'), { recursive: true });
+      fs.writeFileSync(path.join(profile, 'claude-code-sessions', 'account', 'device', 'local_abc.json'), '{}');
+    }
+    fs.mkdirSync(empty, { recursive: true });
+    assert.deepEqual(findMacDesktopProfiles(home), { personal, work });
+    assert.deepEqual(findDesktopProfiles({ platform: 'darwin', home }), { personal, work });
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test('repairs invalid pointer from a valid peer only while target is closed', () => {
+  const { root, personal, work, p, w } = twoProfiles('claude-desktop-invalid-');
+  try {
+    const name = 'local_44444444-4444-4444-8444-444444444444.json';
+    const full = { sessionId: name.slice(0, -5), cliSessionId: '55555555-5555-4555-8555-555555555555',
+      completedTurns: 8, title: 'Complete conversation' };
+    fs.writeFileSync(path.join(p, name), '\0'.repeat(32));
+    fs.writeFileSync(path.join(w, name), JSON.stringify(full));
+    assert.equal(repairInvalidDesktopSessionRecords(work, personal), 1);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(p, name), 'utf8')), full);
+    assert.equal(listBackups(path.join(p, name), 'invalid').length, 1);
+    assert.equal(repairInvalidDesktopSessionRecords(work, personal), 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -199,6 +231,59 @@ test('closed Work profile follows Personal archive state and newer turns', () =>
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('closed profiles preserve both transcripts before aligning a diverged chat', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-diverged-chat-'));
+  try {
+    const profiles = Object.fromEntries(['personal', 'work', 'third'].map((id) => [id, path.join(root, id)]));
+    const leaf = (id) => path.join(profiles[id], 'claude-code-sessions', 'account', 'device');
+    for (const id of Object.keys(profiles)) fs.mkdirSync(leaf(id), { recursive: true });
+    const name = 'local_11111111-1111-4111-8111-111111111111.json';
+    const currentId = '22222222-2222-4222-8222-222222222222';
+    const oldId = '33333333-3333-4333-8333-333333333333';
+    const current = { sessionId: name.slice(0, -5), cliSessionId: currentId, title: 'V100 dashboard',
+      completedTurns: 8, lastActivityAt: 200 };
+    const old = { ...current, cliSessionId: oldId, completedTurns: 12, lastActivityAt: 100 };
+    fs.writeFileSync(path.join(leaf('personal'), name), JSON.stringify(current));
+    for (const id of ['work', 'third']) fs.writeFileSync(path.join(leaf(id), name), JSON.stringify(old));
+    assert.deepEqual(repairDivergentDesktopSessions(profiles, 'work'), { branches: 1, updated: 1 });
+    assert.deepEqual(repairDivergentDesktopSessions(profiles, 'third'), { branches: 1, updated: 1 });
+    syncDesktopSessionRecordsMany(profiles);
+    assert.deepEqual(repairDivergentDesktopSessions(profiles, 'personal'), { branches: 0, updated: 0 });
+    for (const id of Object.keys(profiles)) {
+      assert.equal(JSON.parse(fs.readFileSync(path.join(leaf(id), name))).cliSessionId, currentId);
+      const branch = JSON.parse(fs.readFileSync(path.join(leaf(id), `local_${oldId}.json`)));
+      assert.equal(branch.cliSessionId, oldId);
+      assert.equal(branch.sessionId, `local_${oldId}`);
+    }
+    assert.equal(listBackups(path.join(leaf('work'), name), 'divergent').length, 1);
+    assert.deepEqual(repairDivergentDesktopSessions(profiles, 'work'), { branches: 0, updated: 0 });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('reconciliation never copies turn metadata across different transcripts', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-reconcile-branches-'));
+  try {
+    const personal = path.join(root, 'personal');
+    const work = path.join(root, 'work');
+    const p = path.join(personal, 'claude-code-sessions', 'account', 'device');
+    const w = path.join(work, 'claude-code-sessions', 'account', 'device');
+    fs.mkdirSync(p, { recursive: true });
+    fs.mkdirSync(w, { recursive: true });
+    const name = 'local_11111111-1111-4111-8111-111111111111.json';
+    fs.writeFileSync(path.join(p, name), JSON.stringify({ sessionId: name.slice(0, -5),
+      cliSessionId: '22222222-2222-4222-8222-222222222222', isArchived: false,
+      completedTurns: 20, lastActivityAt: 200, lastAssistantUuid: 'personal' }));
+    fs.writeFileSync(path.join(w, name), JSON.stringify({ sessionId: name.slice(0, -5),
+      cliSessionId: '33333333-3333-4333-8333-333333333333', isArchived: true,
+      completedTurns: 10, lastActivityAt: 100, lastAssistantUuid: 'work' }));
+    assert.equal(reconcileWorkSessionRecords(personal, work), 1);
+    const result = JSON.parse(fs.readFileSync(path.join(w, name)));
+    assert.equal(result.isArchived, false);
+    assert.equal(result.completedTurns, 10);
+    assert.equal(result.lastAssistantUuid, 'work');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('discovers migrated Personal profile and existing Work profile', { skip: process.platform !== 'win32' && 'Claude Desktop profiles exist on Windows only' }, () => {
   const local = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-profile-paths-'));
   try {
@@ -292,9 +377,9 @@ test('repairs only clearly empty matching pointer after Desktop exits and keeps 
     const w = path.join(work, 'claude-code-sessions', 'work-account', 'device');
     fs.mkdirSync(p, { recursive: true });
     fs.mkdirSync(w, { recursive: true });
-    const name = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b.json';
-    const id = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b';
-    const full = { sessionId: id, cliSessionId: '26e615d1-a096-4913-ad43-707fa222f5eb',
+    const name = 'local_44444444-4444-4444-8444-444444444444.json';
+    const id = 'local_44444444-4444-4444-8444-444444444444';
+    const full = { sessionId: id, cliSessionId: '55555555-5555-4555-8555-555555555555',
       completedTurns: 380, lastActivityAt: 200, title: 'Full chat' };
     const empty = { sessionId: id, lastActivityAt: 100, title: 'Full chat' };
     fs.writeFileSync(path.join(p, name), JSON.stringify(full));
@@ -321,10 +406,10 @@ test('repair uses branch currently checked out in copied worktree', () => {
     const w = path.join(work, 'claude-code-sessions', 'work-account', 'device');
     fs.mkdirSync(p, { recursive: true });
     fs.mkdirSync(w, { recursive: true });
-    const name = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b.json';
-    const id = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b';
+    const name = 'local_44444444-4444-4444-8444-444444444444.json';
+    const id = 'local_44444444-4444-4444-8444-444444444444';
     fs.writeFileSync(path.join(p, name), JSON.stringify({ sessionId: id,
-      cliSessionId: '26e615d1-a096-4913-ad43-707fa222f5eb', completedTurns: 2,
+      cliSessionId: '55555555-5555-4555-8555-555555555555', completedTurns: 2,
       lastActivityAt: 200, worktreePath: repo, branch: 'stale-branch' }));
     fs.writeFileSync(path.join(w, name), JSON.stringify({ sessionId: id, lastActivityAt: 100 }));
     assert.equal(repairEmptyDesktopSessionRecords(personal, work), 1);
@@ -341,8 +426,8 @@ test('closed profile updates stale branch with backup, then leaves it stable', (
     const profile = path.join(root, 'work');
     const leaf = path.join(profile, 'claude-code-sessions', 'account', 'device');
     fs.mkdirSync(leaf, { recursive: true });
-    const file = path.join(leaf, 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b.json');
-    fs.writeFileSync(file, JSON.stringify({ cliSessionId: '26e615d1-a096-4913-ad43-707fa222f5eb',
+    const file = path.join(leaf, 'local_44444444-4444-4444-8444-444444444444.json');
+    fs.writeFileSync(file, JSON.stringify({ cliSessionId: '55555555-5555-4555-8555-555555555555',
       completedTurns: 2, worktreePath: repo, branch: 'stale-branch' }));
     assert.equal(alignDesktopSessionBranches(profile), 1);
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).branch, 'current-branch');

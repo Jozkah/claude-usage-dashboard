@@ -1,4 +1,4 @@
-param(
+﻿param(
   [Parameter(Mandatory)][ValidatePattern('^[A-Za-z][A-Za-z0-9]{0,31}$')][string]$Name
 )
 $ErrorActionPreference = 'Stop'
@@ -66,9 +66,12 @@ try {
   }
   $node = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $running.Count -and $node) {
+    # Node writes warnings to stderr; under Stop that would abort the launch before Claude starts.
+    $ErrorActionPreference = 'Continue'
     & $node.Source (Join-Path $PSScriptRoot 'bootstrap-profile.mjs') $Name 2>&1 |
       ForEach-Object { Write-LaunchLog "Bootstrap: $_" }
     if ($LASTEXITCODE -ne 0) { Write-LaunchLog "Bootstrap exited with code $LASTEXITCODE." }
+    $ErrorActionPreference = 'Stop'
   }
   # Starting any account also starts the dashboard sync service, even without its own shortcut.
   & (Join-Path $PSScriptRoot 'start-dashboard.ps1')
@@ -80,6 +83,11 @@ try {
   $claude.Refresh()
   if ($claude.HasExited -and $claude.ExitCode -ne 0) {
     throw "Claude Desktop exited during launch with code $($claude.ExitCode)."
+  }
+  $python = Get-Command pythonw.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($python) {
+    Start-Process -FilePath $python.Source -WindowStyle Hidden `
+      -ArgumentList @('"' + (Join-Path $PSScriptRoot 'profile-taskbar-id.py') + '"', $Name)
   }
 } catch {
   New-Item -ItemType Directory -Force -Path $logDir | Out-Null

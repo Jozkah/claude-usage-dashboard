@@ -48,7 +48,7 @@ export async function fetchCursorStatus(acc, { fetchImpl = fetch, now = Date.now
   const base = { id: acc.id, name: acc.name, configDir: acc.configDir, provider: 'cursor', fetchedAt: now() };
   const apiKey = cursorApiKey(acc.id, env);
   if (!apiKey) {
-    return { ...base, status: 'no_login', message: `Set ${cursorKeyNames(acc.id)[0]} (or CURSOR_API_KEY) for the dashboard server to read this Cursor plan, then restart it.` };
+    return { ...base, status: 'no_login', message: `Grok Build desktop sign-in is separate from dashboard usage. Set ${cursorKeyNames(acc.id)[0]} (or CURSOR_API_KEY) for the dashboard server, then restart it.` };
   }
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeout);

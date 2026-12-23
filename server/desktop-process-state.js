@@ -70,3 +70,33 @@ export function parseDesktopProcessState(profiles, processes) {
   }
   return state;
 }
+
+// Get-CimInstance can be denied for a background process. Get-Process still
+// exposes executable paths for the primary Desktop processes on Windows.
+// Unknown paths fail closed when no Desktop executable can be identified.
+export function parseDesktopProcessPaths(profiles, processes) {
+  const state = Object.fromEntries(Object.keys(profiles).map((id) => [id, false]));
+  let unknown = false;
+  let recognized = false;
+  for (const proc of processes || []) {
+    const executable = proc.Path || '';
+    if (!executable) { unknown = true; continue; }
+    if (/[\\/]claude-code[\\/]/i.test(executable)) continue;
+    if (PACKAGED_APP.test(executable)) {
+      if ('personal' in state) state.personal = true;
+      recognized = true;
+      continue;
+    }
+    const match = executable.match(/[\\/]ClaudePortable([^\\/]+)[\\/][^\\/]+[\\/]Claude\.exe$/i);
+    if (match) {
+      const id = Object.keys(profiles).find((key) =>
+        path.win32.basename(profiles[key]).toLowerCase() === match[1].toLowerCase());
+      if (id) { state[id] = true; recognized = true; }
+      else unknown = true;
+      continue;
+    }
+    unknown = true;
+  }
+  if (unknown && !recognized) for (const id of Object.keys(state)) state[id] = true;
+  return state;
+}
