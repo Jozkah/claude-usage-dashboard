@@ -127,7 +127,7 @@ These actions need the dashboard to run directly on the computer with Claude Cod
 | `PORT` | `4777` | API / production server port |
 | `HOST` | `127.0.0.1` | Interface to listen on |
 | `MOCK` | off | `1` shows fake sample data |
-| `DATA_DIR` | home folder | Where the account list, history, latest readings and token-scan cache (`.claude-usage-tokens.json`) are saved |
+| `DATA_DIR` | home folder | Where the account list, history, latest readings and token-scan cache (`.claude-usage-token-history.json`) are saved |
 | `ACCOUNTS_DIR` | | Treat every sub-folder as one account (name = folder name). Used by Docker; also turns off desktop auto-sync |
 | `API_PORT` | `4777` | Dev only: API port the Vite dev server proxies `/api` to. Set it when you change `PORT` for `npm run dev` |
 | `TZ` | `UTC` | Docker only: time zone of the container (set in `docker-compose.yml`) |
@@ -135,7 +135,7 @@ These actions need the dashboard to run directly on the computer with Claude Cod
 | `ALLOW_ANY_HOST` | off | `1` accepts any host name. Only on a network you trust |
 | `ACCOUNT_AUTO_SYNC` | on | `0` stops the 15-minute automatic account sync. It links every account's `projects` folder to the first account's (shared Claude Code chats) and copies missing skills, commands, agents, plugins and marketplaces between all accounts. It never overwrites or deletes. Run it on demand from an account's ⋮ menu → *Sync all accounts* |
 | `DASHBOARD_NO_REFRESH` | off | `1` stops the dashboard renewing expired Claude Code logins. By default it uses the stored refresh token (like Claude Code does) and writes the new tokens back to that folder's `.credentials.json` |
-| `DASHBOARD_TOKEN` | unset | Shared secret for everything that changes something (add/delete account, sign-in, sync). Send as `X-Dashboard-Token` or `Authorization: Bearer`, or open `/?token=...` once to set a cookie. Without it, other devices can only look: changes are accepted from the computer the dashboard runs on, and with `ALLOW_ANY_HOST=1` from nowhere. Docker cannot tell devices apart, so there everyone who reaches the port can change the account list |
+| `DASHBOARD_TOKEN` | unset | Shared secret for everything that changes something (add/delete account, sign-in, sync). Send as `X-Dashboard-Token` or `Authorization: Bearer`, or open `/?token=...` once to set a cookie. Without it, other devices can only look: changes are accepted from the computer the dashboard runs on (not through a proxy like Tailscale or Caddy), and with `ALLOW_ANY_HOST=1` from nowhere. Docker cannot tell devices apart, so there everyone who reaches the port can change the account list |
 | `DASHBOARD_SYNC_STATE_DIR` | `<DATA_DIR or home>/.claude-usage-sync` | Where the state of the sync, its backups and deleted chats are kept |
 | `NO_OPEN` | off | `1` stops it opening the browser on start |
 | `DESKTOP_AUTO_SYNC` | on for direct Windows and macOS installs | `0` stops the automatic sync of chats and sidebar groups between Claude Desktop profiles. *Sync Claude Desktop now* in the ⋮ menu still works |

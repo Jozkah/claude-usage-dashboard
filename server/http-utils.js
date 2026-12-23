@@ -78,11 +78,17 @@ export function hasBody(headers) {
   return (Number.isFinite(len) && len > 0) || Boolean(headers['transfer-encoding']);
 }
 
-/** True for a request from the computer the server runs on, also when it uses the network address of that computer. */
-export function fromThisComputer({ remoteAddress, localAddress }) {
+/**
+ * True for a request from the computer the server runs on, also when it uses the network address of that computer. A proxy on
+ * this computer (Tailscale, Caddy, `vite --host`) hands on what other devices ask for, under the name that they used.
+ */
+export function fromThisComputer({ remoteAddress, localAddress }, headers = {}) {
+  if (headers['x-forwarded-for'] || headers.forwarded) return false;
   const plain = (address) => String(address || '').replace(/^::ffff:/, '');
+  const loopback = (address) => address === '::1' || /^127(\.\d+){3}$/.test(address);
   const from = plain(remoteAddress);
-  return from === '::1' || from.startsWith('127.') || (from !== '' && from === plain(localAddress));
+  const host = normalizeHost(headers.host);
+  return loopback(from) ? host === 'localhost' || loopback(host) : from !== '' && from === plain(localAddress);
 }
 
 /**

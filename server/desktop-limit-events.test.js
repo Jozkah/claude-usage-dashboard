@@ -31,11 +31,15 @@ test('knows every way Desktop writes a limit, and keeps paused chats when it sta
   const read = createDesktopLimitReader({ now: () => time });
   try {
     fs.writeFileSync(log, chat(1, '5-hour limit · resets 11pm (Europe/Lisbon)') + chat(2, '5-hour limit · resets 1:20am (Europe/Lisbon)')
-      + chat(3, 'weekly limit · resets Jan 2, 9am (Europe/Lisbon)') + chat(4, 'Fable limit · resets Dec 31, 12pm (Europe/Lisbon). Switch to another model to continue.'));
-    const all = [[id(1), at('2026-12-30T23:00:00')], [id(2), at('2026-12-31T01:20:00')], [id(3), at('2027-01-02T09:00:00')], [id(4), at('2026-12-31T12:00:00')]];
+      + chat(3, 'weekly limit · resets Jan 2, 2027, 9am (Europe/Lisbon)') + chat(4, 'Fable limit · resets Dec 31, 12pm (Europe/Lisbon). Switch to another model to continue.'));
+    fs.appendFileSync(log, chat(5, 'weekly limit · resets Jan 3, 9am (Europe/Lisbon)'));
+    const all = [[id(1), at('2026-12-30T23:00:00')], [id(2), at('2026-12-31T01:20:00')], [id(3), at('2027-01-02T09:00:00')], [id(4), at('2026-12-31T12:00:00')], [id(5), at('2027-01-03T09:00:00')]];
     assert.deepEqual([...read(folder)], all);
-    fs.writeFileSync(log, '2026-12-30 21:41:00 [info] the old log is main1.log now\n');
-    assert.deepEqual([...read(folder)], all);
+    // Desktop starts a new log; the last line of the old one has not been read yet.
+    fs.appendFileSync(log, '2026-12-30 21:40:30 [info] [CCD CycleHealth] healthy cycle for local_5 (6s, hadFirstResponse=true)\n');
+    fs.renameSync(log, path.join(folder, 'main1.log'));
+    fs.writeFileSync(log, '2026-12-30 21:41:00 [info] new\n');
+    assert.deepEqual([...read(folder)], all.slice(0, 4));
     fs.appendFileSync(log, '2026-12-30 21:42:00 [info] [CCD CycleHealth] healthy cycle for local_3 (6s, hadFirstResponse=true)\n');
     time = at('2026-12-31T00:00:00');
     assert.deepEqual([...read(folder).keys()], [id(2), id(4)]);

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import crypto from 'node:crypto';
+import test, { mock } from 'node:test';
 import { createTokenStore, mockTokenReport } from './tokens.js';
 
 const NOON = '2026-10-12T12:00:00';
@@ -264,16 +265,19 @@ test('counts requests, failed (API error) and canceled (user interrupt) per day;
   assert.equal(s.getReport(7, NOW).days.length, 1);
 });
 
+const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 /** A folder with a state file and a store that loads it. `write` creates logs, `total` is the input of every day together. */
 function saved() {
   const t = tmp();
   const logs = path.join(t.dir, 'logs');
   fs.mkdirSync(logs);
   const stateFile = path.join(t.dir, 'state.json');
+  const older = path.join(t.dir, 'version5.json');
   return {
-    ...t, logs, stateFile,
+    ...t, logs, stateFile, older,
     write: (name, ...lines) => fs.writeFileSync(path.join(logs, name), lines.join('\n') + '\n'),
-    open(options) { const s = createTokenStore(options); s.load(stateFile); return { s, scan: () => s.scanOnce(() => [logs]), total: () => s.getReport(Infinity, NOW).days.reduce((n, d) => n + d.input, 0) }; },
+    open(options) { const s = createTokenStore(options); s.load(stateFile, older); return { s, scan: () => s.scanOnce(() => [logs]), total: () => s.getReport(Infinity, NOW).days.reduce((n, d) => n + d.input, 0) }; },
   };
 }
 
@@ -320,11 +324,13 @@ test('the state of version 5 is counted again: copies go, days whose logs are de
     const requests = (n) => ({ u: { [key]: [10 * n, 5 * n, 0, 0, 0, 0, n] }, e: [0, n] });
     const pending = (day) => ({ key: 'AAAAAAAAAAAAAAAA', day, model: 'claude-opus-5-5', project: 'unknown', in: 10, out: 5, cr: 0, c5: 0, c1: 0, search: 0 });
     const gone = path.join(t.logs, 'gone.jsonl');
-    fs.writeFileSync(t.stateFile, JSON.stringify({ v: 5, tz: 'Europe/Berlin', updatedAt: 1, seen: ['AAAAAAAAAAAAAAAA'],
+    const former = JSON.stringify({ v: 5, tz: ZONE, updatedAt: 1, seen: ['BBBBBBBBBBBBBBBB'],
       files: { [gone]: { offset: 99, pending: pending('2026-11-02') } },
-      days: { '2026-11-02': requests(7), '2026-11-03': requests(6), '2026-11-04': requests(9) } }));
+      days: { '2026-11-02': requests(7), '2026-11-03': requests(6), '2026-11-04': requests(9) } });
+    fs.writeFileSync(t.older, former);
+    const now = () => new Date(2026, 10, 6, 12).getTime();
     const byDay = (store) => store.s.getReport(Infinity, NOW).days.map((d) => [d.date.slice(-2), d.requests, d.canceled]).reverse();
-    const first = t.open();
+    const first = t.open({ now });
     assert.deepEqual(byDay(first), [['02', 8, 7], ['03', 6, 6], ['04', 9, 9]]); // until the logs are read
     await first.scan();
     const right = [['02', 8, 7], ['03', 3, 0], ['04', 11, 9], ['05', 1, 0]]; // 04: d and e are the last lines of their logs and come on top
@@ -336,6 +342,7 @@ test('the state of version 5 is counted again: copies go, days whose logs are de
     assert.deepEqual(byDay(t.open()), right);
     const state = JSON.parse(fs.readFileSync(t.stateFile, 'utf8'));
     assert.deepEqual([state.v, state.former], [6, undefined]);
+    assert.equal(fs.readFileSync(t.older, 'utf8'), former, 'an older dashboard can still use its own file');
   } finally { t.done(); }
 });
 
@@ -405,4 +412,76 @@ test('only the marker itself is a canceled request, not a text that quotes it', 
   s.ingest(user('u4', [{ type: 'text', text: '[Request interrupted by user for tool use]' }]), f);
   const day = s.getReport(7, NOW).days[0];
   assert.deepEqual([day.requests, day.canceled], [1, 2]);
+});
+
+/** What version 5 saved: `days` maps a day to its number of requests, `seen` lists the messages it remembered. */
+const version5 = (days, seen = [], extra = {}) => JSON.stringify({ v: 5, tz: ZONE, updatedAt: 1, files: {},
+  seen: seen.map((id) => crypto.createHash('sha1').update(`${id}|r`).digest('base64').slice(0, 16)),
+  days: Object.fromEntries(Object.entries(days).map(([day, n]) => [day, { u: { [JSON.stringify(['claude-opus-5-5', 'unknown', '', '', '', 0])]: [10 * n, 5 * n, 0, 0, 0, 0, n] } }])), ...extra });
+const ids = (prefix, count) => Array.from({ length: count }, (_, i) => `${prefix}${i}`);
+
+test('copies of chats do not hide that other logs of the same day were deleted', async () => {
+  const t = saved();
+  try {
+    const now = () => new Date(2026, 11, 20, 12).getTime();
+    const blocks = (day) => ids('m', 100).flatMap((id) => [1, 2, 3].map(() => line(id + day, { ts: `2026-${day}T12:00:00` })));
+    // 250 requests a day, 100 of them in a chat that was forked, 150 in a log that is deleted by now. Only a day that is too
+    // young for that can have counted the copies.
+    for (const day of ['10-20', '12-19']) for (const name of ['chat', 'fork']) t.write(`${name}-${day}.jsonl`, ...blocks(day), line(`end-${name}-${day}`, { ts: '2026-12-20T09:00:00' }));
+    fs.writeFileSync(t.older, version5({ '2026-10-20': 250, '2026-12-18': 5, '2026-12-19': 200 }));
+    const { s, scan } = t.open({ now });
+    await scan();
+    const requests = Object.fromEntries(s.getReport(Infinity, now()).days.map((d) => [d.date.slice(5), d.requests]));
+    assert.deepEqual(requests, { '12-20': 4, '12-19': 100, '12-18': 5, '10-20': 250 });
+  } finally { t.done(); }
+});
+
+test('what version 5 counted does not count again when its log appears later', async () => {
+  const t = saved();
+  try {
+    const now = () => NOW;
+    t.write('here.jsonl', line('a'), line('b'), line('c'));
+    fs.writeFileSync(t.older, version5({ '2026-10-12': 3, '2026-10-01': 4 }, ['a', 'b', 'c', ...ids('x', 4)]));
+    const first = t.open({ now });
+    await first.scan();
+    assert.equal(first.total(), 70);
+    t.write('later.jsonl', ...ids('x', 4).map((id) => line(id, { ts: '2026-10-01T12:00:00' })), line('a'), line('new'));
+    await first.scan();
+    assert.equal(first.total(), 80);
+    await first.s.save();
+    assert.equal(t.open({ now }).total(), 80);
+  } finally { t.done(); }
+});
+
+test('days that version 5 counted in another time zone stay as they are', async () => {
+  const t = saved();
+  try {
+    t.write('a.jsonl', line('a'), line('b', { ts: '2026-10-11T12:00:00' }), line('c', { ts: '2026-10-11T12:00:00' }), line('d'));
+    fs.writeFileSync(t.older, version5({ '2026-10-11': 3 }, ['a', 'b', 'c'], { tz: ZONE === 'Asia/Tokyo' ? 'UTC' : 'Asia/Tokyo' }));
+    const { scan, total } = t.open({ now: () => NOW });
+    await scan();
+    assert.equal(total(), 30 + 10 + 10);
+  } finally { t.done(); }
+});
+
+test('a history that cannot be read right now is not taken for a missing one', async () => {
+  const t = saved();
+  try {
+    t.write('a.jsonl', line('a'));
+    const first = t.open();
+    await first.scan();
+    const state = fs.readFileSync(t.stateFile);
+    for (const file of [t.stateFile, `${t.stateFile}.ids`]) {
+      const read = fs.readFileSync;
+      mock.method(fs, 'readFileSync', (name, ...rest) => { if (name === file) throw Object.assign(new Error('locked'), { code: 'EBUSY' }); return read(name, ...rest); });
+      const s = createTokenStore();
+      assert.throws(() => s.load(t.stateFile, t.older), /locked/);
+      mock.restoreAll();
+      s.state.days['2026-10-12'] = { u: {} };
+      await s.save();
+      assert.deepEqual(fs.readFileSync(t.stateFile), state);
+      s.load(t.stateFile, t.older);
+      assert.equal(sum(s.getReport(7, NOW)), 15);
+    }
+  } finally { mock.restoreAll(); t.done(); }
 });

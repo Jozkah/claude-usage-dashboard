@@ -33,6 +33,12 @@ test('preserves local account entries and rejects paths outside home', () => {
   ], 'C:\\Users\\Me', path.win32), /relative/);
 });
 
+test('a list that names one folder twice adds it once', () => {
+  const manifest = { version: 1, accounts: [{ id: 'main', name: 'Main', folder: '.claude' }, { id: 'again', name: 'Again', folder: '.claude' }] };
+  const result = importAccountManifest(manifest, '/Users/me', [], path.posix);
+  assert.deepEqual([result.accounts.map((account) => account.id), result.skipped], [['main'], 1]);
+});
+
 test('a folder that is already listed is not added again, and a taken id gets a number', () => {
   const manifest = { version: 1, accounts: [{ id: 'main', name: 'Main', folder: '.claude' }, { id: 'work', name: 'Work', folder: '.claude-work' }] };
   const local = [{ id: 'personal', name: 'Mine', configDir: '/Users/me/.claude' }, { id: 'work', name: 'Other work', configDir: '/Users/me/.claude-other' }];

@@ -44,6 +44,6 @@ export function importAccountManifest(manifest, home, existing = [], pathModule 
     return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   };
   const known = new Set(existing.map(folder));
-  const added = normalized.accounts.filter((account) => !known.has(folder(account)));
+  const added = normalized.accounts.filter((account) => { const own = folder(account); return !known.has(own) && known.add(own); });
   return { accounts: uniqueIds([...existing, ...added]), added, skipped: normalized.accounts.length - added.length };
 }

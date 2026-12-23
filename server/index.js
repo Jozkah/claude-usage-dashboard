@@ -402,7 +402,7 @@ function hostOk(req) {
    Returns true when blocked (response already sent). */
 function blocked(req, res) {
   // In Docker every request comes from the address of the container network.
-  const local = Boolean(ACCOUNTS_DIR) || fromThisComputer(req.socket);
+  const local = Boolean(ACCOUNTS_DIR) || fromThisComputer(req.socket, req.headers);
   const denied = guardMutation(req.headers, { token: DASHBOARD_TOKEN, allowAnyHost: ALLOW_ANY_HOST, local });
   if (!denied) return false;
   sendJson(res, denied.status, { error: denied.error });
@@ -728,7 +728,8 @@ export function createServer() {
 function startTokenScan() {
   // Chat logs to read. Accounts that share a folder (junction) are only read once.
   startTokenScanner({
-    file: path.join(DATA_DIR, '.claude-usage-tokens.json'),
+    file: path.join(DATA_DIR, '.claude-usage-token-history.json'),
+    older: path.join(DATA_DIR, '.claude-usage-tokens.json'),
     getRoots: () => {
       const seen = new Set();
       for (const a of loadAccounts()) {
