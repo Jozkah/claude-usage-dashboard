@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createBackup, listBackups } from './sync-support.js';
 import { syncDesktopSidebars, desktopLabelSyncStatus, encodeLocalStorageValue, decodeLocalStorageValue } from './desktop-label-sync.js';
-import { openStore, storeKey, writeSidebar } from './test-sidebar.js';
+import { openStore, signOut, storeKey, writeSidebar } from './test-sidebar.js';
 
 /** Runs `use` with closed Desktop profiles in a temporary folder. */
 async function withProfiles(use) {
@@ -130,6 +130,53 @@ test('of several accounts in one profile the signed-in one is written', () => wi
   const result = await w.sync({ targets: ['work'] });
   assert.deepEqual([result.skippedScopes, result.updated], [['work#old/org'], 1]);
   assert.deepEqual(w.read('work').groups, ['Trips']);
+}));
+
+test('when another account signs in to a profile, only its sidebar is written and waited for', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id } });
+  await w.add('work');
+  const config = JSON.parse(fs.readFileSync(w.configOf('work'), 'utf8'));
+  const prefs = config.preferences.epitaxyPrefs;
+  prefs['dframe-group-scopes']['old/org'] = { groups: [], assignments: {}, order: {} };
+  prefs['dframe-code-sections']['old/org'] = { sections: [{ id: 'sessions', kind: 'sessions' }] };
+  fs.writeFileSync(w.configOf('work'), JSON.stringify(config));
+  fs.writeFileSync(path.join(w.profiles.work, 'config.json'), JSON.stringify({ lastKnownAccountUuid: 'work-account', lastActiveOrgUuid: 'org' }));
+  assert.equal((await w.sync({ targets: ['personal'] })).waiting.work, 1);
+  const result = await w.sync();
+  assert.deepEqual([result.skippedScopes, result.updated, w.read('work').groups], [['work#old/org'], 1, ['Trips']]);
+  assert.equal((await w.sync({ targets: ['personal'] })).waiting.work, 0);
+}));
+
+test('a closed profile nobody is signed in to is left alone, and keeps its groups for the next sign-in', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id } });
+  await w.add('work', { groups: [trips], assignments: { a: trips.id } });
+  await w.sync();
+  await signOut(w.profiles.work);
+  w.edit('personal', (groups) => { groups.assignments['code:local_b'] = trips.id; });
+  const before = fs.readFileSync(w.configOf('work'), 'utf8');
+  const errors = [];
+  assert.equal((await w.sync({ errors })).updated, 0);
+  assert.deepEqual(errors, []);
+  assert.equal(fs.readFileSync(w.configOf('work'), 'utf8'), before);
+  assert.deepEqual(listBackups(path.join(w.profiles.work, 'Local Storage', 'leveldb'), '', { stateDir: w.stateDir }), []);
+  // Signed in again: the window starts with the groups it had, which is not a new decision of the person.
+  await w.sync({ targets: ['personal', 'third'] });
+  assert.deepEqual(w.read('personal').chats, { a: 'Trips', b: 'Trips' });
+}));
+
+test('an account that shows no groups for a while does not bring back its old ones as something new', () => withProfiles(async (w) => {
+  const many = ['one', 'two', 'three', 'four'].map((id) => ({ id: `g-${id}`, name: id }));
+  await w.add('personal', { groups: many, assignments: { a: 'g-one', b: 'g-one' } });
+  await w.add('work', { groups: many, assignments: { a: 'g-one', b: 'g-one' } });
+  await w.sync();
+  const old = fs.readFileSync(w.configOf('work'), 'utf8');
+  w.edit('work', (groups, sections) => { groups.groups = []; groups.assignments = {}; sections.sections = [{ id: 'sessions', kind: 'sessions' }]; });
+  await w.sync({ targets: ['personal'] });
+  w.edit('personal', (groups) => { groups.assignments['code:local_a'] = 'g-two'; });
+  await w.sync({ targets: ['personal'] });
+  fs.writeFileSync(w.configOf('work'), old);
+  await w.sync({ targets: ['personal'] });
+  assert.deepEqual(w.read('personal').chats, { a: 'two', b: 'one' });
 }));
 
 test('chats an account does not have are not listed there, but come along later', () => withProfiles(async (w) => {

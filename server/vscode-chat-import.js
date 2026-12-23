@@ -119,6 +119,7 @@ export function importVscodeChats(profiles, { configDirs, index = createChatInde
         adoptedFromOtherSurface: true,
         adoptedFrom: 'vscode',
       };
+      fs.mkdirSync(view.leaf, { recursive: true });
       writeFileAtomic(path.join(view.leaf, `${pointer.sessionId}.json`), JSON.stringify(pointer));
       done[item.cliSessionId] = Date.now();
       seen?.delete(item.file);

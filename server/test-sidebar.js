@@ -27,3 +27,11 @@ export async function writeSidebar(profile, scope, { groups = [], assignments = 
   await put('LSS-persisted.dframe-code-sections', { value: { [scope]: { sections } }, timestamp: 0 });
   await db.close();
 }
+
+/** What is left of the sidebar after a person signed out: Desktop only keeps how it looks, and the settings file. */
+export async function signOut(profile) {
+  const db = await openStore(profile, { createIfMissing: false });
+  await db.put(storeKey('dframe-store'), encodeLocalStorageValue(JSON.stringify({ version: 1, state: { sidebarWidth: 300, navPinnedIds: null } })));
+  for (const name of ['LSS-persisted.dframe-group-scopes', 'LSS-persisted.dframe-code-sections', 'ccd-sync-pending:ccd/dframe-store']) await db.del(storeKey(name));
+  await db.close();
+}

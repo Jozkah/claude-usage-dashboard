@@ -66,6 +66,20 @@ function scenario(name, run, ids) {
 
 const turns = (count, minute, extra = {}) => ({ cliSessionId: CLI.a, title: 'Chat', completedTurns: count, lastActivityAt: Date.parse('2026-12-01T08:00:00Z') + minute * MINUTE, ...extra });
 
+scenario('when another account signs in to a profile, it gets all chats and the old account keeps its own', (w) => {
+  w.save('personal', turns(1, 0));
+  w.clock = 1;
+  w.sync();
+  fs.writeFileSync(path.join(w.profiles.work, 'config.json'), JSON.stringify({ lastKnownAccountUuid: 'new-account', lastActiveOrgUuid: 'new-org' }));
+  const before = fs.readFileSync(w.file('work'), 'utf8');
+  w.save('personal', turns(2, 5, { title: 'Later' }));
+  w.clock = 10;
+  assert.deepEqual(w.sync().copied, { personal: 0, work: 1, third: 0 });
+  const copy = path.join(w.profiles.work, 'claude-code-sessions', 'new-account', 'new-org', `local_${CHAT}.json`);
+  assert.equal(JSON.parse(fs.readFileSync(copy, 'utf8')).title, 'Later');
+  assert.equal(fs.readFileSync(w.file('work'), 'utf8'), before);
+});
+
 scenario('a new chat reaches every other account, without the connectors of the account that started it', (w) => {
   w.save('personal', turns(1, 0, { permissionMode: 'plan', forkedFromSessionId: 'local_parent', remoteMcpServersConfig: [{ name: 'mail' }],
     enabledMcpTools: { x: true }, remoteControlUserEnabled: true, bridgeSessionIds: ['b'], pinCopyId: 'pin' }));

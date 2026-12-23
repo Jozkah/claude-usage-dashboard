@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createChatIndex, desktopNeedsSignIn, findDesktopProfiles, findMacDesktopProfiles, findWindowsDesktopProfiles, sessionLeaves } from './desktop-profiles.js';
+import { createChatIndex, desktopNeedsSignIn, findDesktopProfiles, findMacDesktopProfiles, findWindowsDesktopProfiles } from './desktop-profiles.js';
 
 function profile() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-profile-'));
@@ -54,15 +54,37 @@ test('uses the folders of the signed-in accounts, otherwise the one used last', 
     fs.utimesSync(path.join(other, 'local_dd.json'), new Date(1000), new Date(1000));
     fs.writeFileSync(chat, '{}');
     const index = createChatIndex();
-    assert.equal(sessionLeaves(root), leaf);
     assert.deepEqual(index.read(root).leaves, [leaf]);
     const config = (scopes) => fs.writeFileSync(path.join(root, 'claude_desktop_config.json'), JSON.stringify({ preferences: { epitaxyPrefs: { 'dframe-code-sections': scopes } } }));
     config({ 'other-account/org': {} });
-    assert.equal(sessionLeaves(root), other);
     assert.deepEqual(index.read(root).leaves, [other]);
     config({ 'other-account/org': {}, 'account/org': {}, 'third/org': {} });
     assert.deepEqual(index.read(root).leaves, [leaf, other]);
-    assert.throws(() => sessionLeaves(path.join(root, 'nope')), /No local Desktop session folder/);
+  } finally { done(); }
+});
+
+test('the chats of a profile are those of the account that is signed in, also right after another one signed in', () => {
+  const { root, leaf, chat, done } = profile();
+  try {
+    fs.writeFileSync(chat, '{}');
+    const signIn = (account, org) => fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ lastKnownAccountUuid: account, lastActiveOrgUuid: org }));
+    const index = createChatIndex();
+    signIn('new-account', 'new-org');
+    const own = path.join(root, 'claude-code-sessions', 'new-account', 'new-org');
+    const view = index.read(root);
+    assert.deepEqual([view.leaf, view.leaves, view.chats.size], [own, [], 0]);
+    fs.mkdirSync(own, { recursive: true });
+    fs.writeFileSync(path.join(own, 'local_dd.json'), '{}');
+    assert.deepEqual([...index.read(root).chats.keys()], ['local_dd.json']);
+    signIn('account', 'org');
+    assert.deepEqual([index.read(root).leaf, [...index.read(root).chats.keys()]], [leaf, ['local_abc.json']]);
+    signIn('ACCOUNT', 'Org'); // ids are the same in any case
+    assert.equal(index.read(root).leaf, leaf);
+    signIn('new-account', undefined); // signed out: the folder used last
+    fs.utimesSync(path.join(own, 'local_dd.json'), new Date(1000), new Date(1000));
+    assert.equal(index.read(root).leaf, leaf);
+    signIn('..', '..');
+    assert.equal(index.read(root).leaf, leaf);
   } finally { done(); }
 });
 

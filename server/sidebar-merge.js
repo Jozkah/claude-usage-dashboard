@@ -18,7 +18,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const viewSettings = ({ id, name, order, members, ...settings }) => settings;
 
 /** People remove groups and chats one at a time. When most of them vanish between two rounds, the settings were lost. */
-function wasReset(before, now, knows) {
+export function wasReset(before, now, knows) {
   const left = new Set(now.groups.map((group) => group.id));
   const assigned = new Map(now.assignments);
   const lostGroups = before.groups.filter((group) => !left.has(group.id)).length;

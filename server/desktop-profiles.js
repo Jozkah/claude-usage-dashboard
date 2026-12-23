@@ -23,28 +23,30 @@ export function listLeaves(profile) {
   return leaves;
 }
 
-function newestPointerMtime(leaf) {
-  let newest = 0;
+const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+
+/**
+ * Who is signed in to a Desktop profile, as "<account>/<organization>"; null when nobody is, or when Desktop did not
+ * note it. The chats of that account are in the folder of the same name.
+ * @param {string} profile
+ */
+export function signedInScope(profile) {
   try {
-    for (const file of fs.readdirSync(leaf)) {
-      if (POINTER.test(file)) newest = Math.max(newest, fs.statSync(path.join(leaf, file)).mtimeMs);
-    }
-  } catch { /* unreadable leaf counts as empty */ }
-  return newest;
+    const { lastKnownAccountUuid: account, lastActiveOrgUuid: org } = readJson(path.join(profile, 'config.json'));
+    return [account, org].every((id) => /^[\w-]+$/.test(id ?? '')) ? `${account}/${org}`.toLowerCase() : null;
+  } catch { return null; } // no settings yet, or being written right now
 }
 
 // Account ids of the sidebar scopes in the profile config ("<account>/<org>" keys), lowercased.
-export function activeAccountIds(profile) {
+function activeAccountIds(profile) {
   try {
-    const text = fs.readFileSync(path.join(profile, 'claude_desktop_config.json'), 'utf8').replace(/^\uFEFF/, '');
-    const scopes = JSON.parse(text).preferences?.epitaxyPrefs?.['dframe-code-sections'];
+    const scopes = readJson(path.join(profile, 'claude_desktop_config.json')).preferences?.epitaxyPrefs?.['dframe-code-sections'];
     return Object.keys(scopes && typeof scopes === 'object' ? scopes : {}).map((scope) => scope.split('/')[0].toLowerCase());
   } catch { return []; }
 }
 
-// A profile can hold several account/device folders (second sign-in, new device id). Active
-// leaves are those of accounts signed in per the config; without a match the folder with the
-// most recently modified pointer is used. Newest first.
+// When nobody is signed in to a profile with several account folders: the folders of the accounts that have a sidebar
+// in the config, without a match the folder with the most recently modified pointer. Newest first.
 /** @param {{ leaf: string, newest: number }[]} leaves @param {string[]} accountIds */
 function pickActive(leaves, accountIds) {
   const ranked = [...leaves].sort((a, b) => b.newest - a.newest || a.leaf.localeCompare(b.leaf));
@@ -52,19 +54,6 @@ function pickActive(leaves, accountIds) {
   const matching = ranked.filter(({ leaf }) => accounts.has(path.basename(path.dirname(leaf)).toLowerCase()));
   return matching.length ? matching : ranked.slice(0, 1);
 }
-
-export function activeSessionLeaves(profile) {
-  const leaves = listLeaves(profile).map((leaf) => ({ leaf, newest: newestPointerMtime(leaf) }));
-  if (!leaves.length) {
-    const error = /** @type {NodeJS.ErrnoException} */ (new Error(`No local Desktop session folder found in profile ${profile}.`));
-    error.code = 'NO_SESSION_FOLDER';
-    throw error;
-  }
-  return pickActive(leaves, activeAccountIds(profile)).map(({ leaf }) => leaf);
-}
-
-// The leaf where new pointers are written.
-export function sessionLeaves(profile) { return activeSessionLeaves(profile)[0]; }
 
 // What the sync needs to know about a chat. The whole record is about 300 KB, nearly all of it connector lists.
 const FACTS = ['sessionId', 'cliSessionId', 'priorCliSessionIds', 'lastActivityAt', 'lastTurnEdgeAt', 'latestUserFrameAt',
@@ -76,7 +65,8 @@ const FACTS = ['sessionId', 'cliSessionId', 'priorCliSessionIds', 'lastActivityA
  * @typedef {{ name: string, file: string, size: number, mtimeMs: number, facts: Record<string, any> | null, damaged: boolean, error?: Error }} Chat
  * `facts` is null when the record is damaged (not JSON, for example zeros after a power cut) or could not be read (`error`).
  * @typedef {{ leaf: string, leaves: string[], chats: Map<string, Chat>, deleted: Map<string, string> }} ProfileChats
- * `leaf` takes new chats; `deleted` maps the ids of chats the person deleted here to Desktop's marker files.
+ * Only the account that is signed in counts: what its folder lacks is missing in the window, whatever a former account has.
+ * `leaf` takes new chats and may not exist yet; `deleted` maps the ids of chats the person deleted here to Desktop's marker files.
  */
 
 /** @returns {Chat} */
@@ -96,8 +86,9 @@ function readChat(name, file, stat) {
  * parsing all of them again every few seconds kept a whole processor core busy.
  */
 export function createChatIndex() {
-  /** @type {Map<string, { config: string, accounts: string[], files: Map<string, Chat> }>} */
+  /** @type {Map<string, { config: string, accounts: string[], login: string, scope: string | null, files: Map<string, Chat> }>} */
   const known = new Map();
+  const stampOf = (file) => { const stat = fs.statSync(file, { throwIfNoEntry: false }); return stat ? `${stat.size}:${stat.mtimeMs}` : ''; };
   return {
     /** Null when nobody has signed in to this profile yet. @param {string} profile @returns {ProfileChats | null} */
     read(profile) {
@@ -121,19 +112,21 @@ export function createChatIndex() {
         }
         return { leaf, chats, deleted, newest };
       });
-      let config = '';
-      try { const stat = fs.statSync(path.join(profile, 'claude_desktop_config.json')); config = `${stat.size}:${stat.mtimeMs}`; } catch { /* no settings yet */ }
-      const accounts = before && before.config === config ? before.accounts : activeAccountIds(profile);
-      known.set(profile, { config, accounts, files });
+      const config = stampOf(path.join(profile, 'claude_desktop_config.json'));
+      const accounts = before?.config === config ? before.accounts : activeAccountIds(profile);
+      const login = stampOf(path.join(profile, 'config.json'));
+      const scope = before?.login === login ? before.scope : signedInScope(profile);
+      known.set(profile, { config, accounts, login, scope, files });
       if (!leaves.length) return null;
-      const active = /** @type {typeof leaves} */ (pickActive(leaves, accounts));
+      const own = scope && path.join(profile, 'claude-code-sessions', ...scope.split('/'));
+      const active = own ? leaves.filter(({ leaf }) => leaf.toLowerCase() === own.toLowerCase()) : /** @type {typeof leaves} */ (pickActive(leaves, accounts));
       const chats = new Map();
       const deleted = new Map();
       for (const entry of active) {
         for (const chat of entry.chats) if (!(chats.get(chat.name)?.mtimeMs >= chat.mtimeMs)) chats.set(chat.name, chat);
         for (const name of entry.deleted) deleted.set(name.slice('deleted_'.length).toLowerCase(), path.join(entry.leaf, name));
       }
-      return { leaf: active[0].leaf, leaves: active.map((entry) => entry.leaf), chats, deleted };
+      return { leaf: active[0]?.leaf || /** @type {string} */ (own), leaves: active.map((entry) => entry.leaf), chats, deleted };
     },
   };
 }
@@ -212,6 +205,6 @@ export function findDesktopProfiles({ platform = process.platform, home = os.hom
  * @param {string} directory
  */
 export function desktopNeedsSignIn(directory) {
-  try { return Boolean(JSON.parse(fs.readFileSync(path.join(directory, 'config.json'), 'utf8').replace(/^\uFEFF/, ''))['oauth:staleSessionLatch']); }
+  try { return Boolean(readJson(path.join(directory, 'config.json'))['oauth:staleSessionLatch']); }
   catch { return false; } // no Desktop profile, or being written right now
 }

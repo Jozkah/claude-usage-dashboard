@@ -233,6 +233,7 @@ export function syncDesktopChats(profiles, { index = createChatIndex(), startedA
         const stat = fs.statSync(file, { throwIfNoEntry: false });
         return chat ? stat?.size === chat.size && stat.mtimeMs === chat.mtimeMs : !stat;
       };
+      if (!chat) fs.mkdirSync(path.dirname(file), { recursive: true }); // an account that has just signed in
       if (!writeFileAtomic(file, JSON.stringify(record), { stillValid })) return;
       const at = now();
       windowNote(id, name).at = at;

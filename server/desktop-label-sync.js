@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { mergeSidebars } from './sidebar-merge.js';
+import { mergeSidebars, wasReset } from './sidebar-merge.js';
 import { organizeDesktopFolders } from './desktop-folder-organizer.js';
-import { createChatIndex, listLeaves } from './desktop-profiles.js';
+import { createChatIndex, listLeaves, signedInScope } from './desktop-profiles.js';
 import { desktopStartedAt } from './desktop-running.js';
 import { createBackup, listBackups, writeFileAtomic, loadState, saveState } from './sync-support.js';
 
@@ -58,11 +58,14 @@ async function buildSidebarOps(db, scope, groups, sections) {
   const sectionsRecord = entries.get('LSS-persisted.dframe-code-sections');
   const owner = entries.get('ccd-sync-owner');
   const pending = entries.get('ccd-sync-pending:ccd/dframe-store');
-  if (!storeRecord || !groupsRecord || !sectionsRecord || !owner || decode(owner.value) !== scope.split('/')[0]) {
+  if (!storeRecord || !owner || decode(owner.value) !== scope.split('/')[0]) {
     throw Object.assign(new Error('The sidebar store belongs to another account.'), { code: 'SCOPE_OWNER_MISMATCH' });
   }
   if (pending && decode(pending.value) !== scope) throw new Error('Another account has an unsent sidebar change.');
   const store = JSON.parse(decode(storeRecord.value));
+  // Signing out removes the groups here. The next sign-in takes them from the settings file and from the server.
+  if (!groupsRecord && !store.state?.customGroupsByScope) throw Object.assign(new Error('Nobody is signed in.'), { code: 'SIGNED_OUT' });
+  if (!groupsRecord || !sectionsRecord) throw new Error('Desktop sidebar storage schema changed.');
   const groupMirror = JSON.parse(decode(groupsRecord.value));
   const sectionMirror = JSON.parse(decode(sectionsRecord.value));
   if (!store.state?.customGroupsByScope || !store.state?.codeSidebarByScope ||
@@ -173,6 +176,7 @@ function readSidebars(id, profile, { mayRestore, stateDir }) {
   }
   const prefs = config.preferences?.epitaxyPrefs || {};
   const scopes = Object.keys(prefs['dframe-code-sections'] || {});
+  const signedIn = signedInScope(profile);
   const leaves = listLeaves(profile);
   return scopes.map((scope) => {
     const entry = prefs['dframe-code-sections'][scope];
@@ -187,6 +191,7 @@ function readSidebars(id, profile, { mayRestore, stateDir }) {
     const { assignments = {}, filedApart = [] } = prefs['dframe-group-scopes']?.[scope] || {};
     const others = new Set([...Object.keys(assignments), ...filedApart].filter((chat) => !/^code:local_(?!cli_)/.test(chat)));
     return { id: scopes.length > 1 ? `${id}#${scope}` : id, profileId: id, profile, configPath, prefs, scope, alone: scopes.length === 1,
+      former: !!signedIn && signedIn !== scope.toLowerCase(),
       time: fs.statSync(configPath).mtimeMs, knows: (chat) => others.has(chat) || names.has(`${chat.replace('code:', '')}.json`) };
   });
 }
@@ -250,7 +255,10 @@ export async function syncDesktopSidebars(profiles, { index = createChatIndex(),
   for (const account of accounts) {
     const { profileId, profile, configPath, prefs, scope } = account;
     const current = layoutOf(prefs, scope);
-    state.seen[seenKey(account)] = current;
+    const before = state.seen[seenKey(account)];
+    // What a window that lost its groups shows later is what it had before, not something the person did since.
+    state.seen[seenKey(account)] = before && wasReset(before, current, account.knows) ? before : current;
+    if (account.former) { result.skippedScopes.push(account.id); continue; }
     const next = settingsFor(account, agreed);
     const nextPrefs = { 'dframe-code-sections': { [scope]: {} } };
     applySettings(nextPrefs, scope, next);
@@ -272,7 +280,7 @@ export async function syncDesktopSidebars(profiles, { index = createChatIndex(),
       result.updated++;
     } catch (error) {
       // The store only holds the account that is signed in now; the others of the same profile cannot be written.
-      if (error.code === 'SCOPE_OWNER_MISMATCH' && !account.alone) result.skippedScopes.push(account.id);
+      if (error.code === 'SIGNED_OUT' || (error.code === 'SCOPE_OWNER_MISMATCH' && !account.alone)) result.skippedScopes.push(account.id);
       else errors.push({ file: profile, error: `${account.id}: ${error.message}` });
     }
   }
