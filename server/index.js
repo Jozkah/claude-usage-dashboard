@@ -32,8 +32,7 @@ import { findDesktopProfiles, desktopNeedsSignIn } from './desktop-profiles.js';
 import { openDesktop } from './desktop-window.js';
 import { openMacTerminal } from './mac-launch.js';
 import { desktopLabelSyncStatus } from './desktop-label-sync.js';
-import { syncCodeSetup } from './code-setup-sync.js';
-import { syncAllAccounts } from './account-sync.js';
+import { inAccountWorker } from './account-worker.js';
 import { fetchCodexStatus } from './codex.js';
 import { fetchGrokStatus } from './grok.js';
 import { fetchCursorStatus } from './cursor.js';
@@ -129,12 +128,17 @@ const ACCOUNT_AUTO_SYNC = !MOCK && !ACCOUNTS_DIR && process.env.ACCOUNT_AUTO_SYN
 const ACCOUNT_SYNC_MS = 15 * 60 * 1000;
 let accountSyncStatus = { enabled: ACCOUNT_AUTO_SYNC, lastRun: null, lastError: null, result: null };
 let accountSyncBusy = false;
-function runAccountSync() {
+/** One at a time: two copies into the same account would get in each other's way.
+ * @type {typeof inAccountWorker} */
+async function accountTask(task, input) {
   if (accountSyncBusy) throw new HttpError(409, 'Account sync is already running.');
   accountSyncBusy = true;
+  try { return await inAccountWorker(task, input); } finally { accountSyncBusy = false; }
+}
+async function runAccountSync() {
   try {
     const accounts = claudeAccounts().map((a) => ({ id: a.id, name: a.name, configDir: expandHome(a.configDir) }));
-    const result = syncAllAccounts(accounts);
+    const result = await accountTask('all', { accounts });
     const errors = result.accounts.flatMap((a) => a.errors.map((e) => `${a.name || a.id}: ${e}`));
     accountSyncStatus = { ...accountSyncStatus, lastRun: Date.now(), lastError: errors.length ? errors.join(' | ') : null, result };
     return result;
@@ -143,12 +147,12 @@ function runAccountSync() {
       accountSyncStatus = { ...accountSyncStatus, lastRun: Date.now(), lastError: error instanceof Error ? error.message : String(error) };
     }
     throw error;
-  } finally { accountSyncBusy = false; }
+  }
 }
 function startAccountSync() {
-  const run = () => {
+  const run = async () => {
     try {
-      const r = runAccountSync();
+      const r = await runAccountSync();
       const n = r.accounts.reduce((t, a) => t + a.setup.skills + a.setup.commands + a.setup.agents + a.setup.plugins, 0);
       if (n) console.log(`Account sync: ${n} item(s) copied`);
     } catch (error) {
@@ -629,7 +633,7 @@ async function handler(req, res) {
         return sendJson(res, 400, { error: custom ? 'Unknown source or target account.' : 'Personal and Work accounts are required.' });
       }
       try {
-        return sendJson(res, 200, syncCodeSetup(expandHome(personal.configDir), expandHome(work.configDir)));
+        return sendJson(res, 200, await accountTask('setup', { source: expandHome(personal.configDir), target: expandHome(work.configDir) }));
       } catch (error) {
         return sendJson(res, 409, { error: error.message });
       }
@@ -638,7 +642,7 @@ async function handler(req, res) {
     if (req.method === 'POST' && url.pathname === '/api/accounts/sync-all') {
       if (MOCK || ACCOUNTS_DIR) return sendJson(res, 400, { error: 'Account sync requires a direct installation.' });
       if (blocked(req, res)) return;
-      try { return sendJson(res, 200, runAccountSync()); }
+      try { return sendJson(res, 200, await runAccountSync()); }
       catch (error) { return sendJson(res, error instanceof HttpError ? error.status : 409, { error: error.message }); }
     }
 

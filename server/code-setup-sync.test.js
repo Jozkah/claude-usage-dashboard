@@ -109,25 +109,28 @@ test('a failure part-way removes everything copied and keeps the previous index 
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('copies only plugin versions that are missing and never walks existing ones', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-code-setup-incremental-'));
+test('copies the plugin versions an account uses, never the outdated ones', () => {
+  const { root, personal, work } = setupPair();
   try {
-    const personal = path.join(root, 'personal');
-    const work = path.join(root, 'work');
-    for (const dir of [personal, work]) fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
-    const version = (home, v, file, text) => {
-      const dir = path.join(home, 'plugins', 'cache', 'market', 'one', v);
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, file), text);
-    };
-    version(personal, '1.0.0', 'a.txt', 'source');
-    version(work, '1.0.0', 'local.txt', 'target'); // existing unit: left exactly as it is
-    version(personal, '2.0.0', 'b.txt', 'new');
+    const dirOf = (home, name, v) => path.join(home, 'plugins', 'cache', 'market', name, v);
+    const version = (home, name, v, file) => { fs.mkdirSync(dirOf(home, name, v), { recursive: true }); fs.writeFileSync(path.join(dirOf(home, name, v), file), 'x'); };
+    const installed = (home, versions) => fs.writeFileSync(path.join(home, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2,
+      plugins: Object.fromEntries(Object.entries(versions).map(([name, v]) => [`${name}@market`, [{ scope: 'user', installPath: dirOf(home, name, v) }]])) }));
+    version(personal, 'one', '1.0.0', 'outdated.txt');
+    version(personal, 'one', '2.0.0', 'a.txt');
+    version(personal, 'two', '1.1.0', 'b.txt');
+    installed(personal, { one: '2.0.0', two: '1.1.0' });
+    version(work, 'two', '1.0.0', 'own.txt'); // this account updates on its own
+    installed(work, { two: '1.0.0' });
+    assert.equal(syncCodeSetup(personal, work).plugins, 1);
+    const versions = (name) => fs.readdirSync(path.join(work, 'plugins', 'cache', 'market', name));
+    assert.deepEqual(versions('one'), ['2.0.0']);
+    assert.deepEqual(versions('two'), ['1.0.0']);
+    assert.deepEqual(fs.readdirSync(dirOf(work, 'two', '1.0.0')), ['own.txt']);
+    // a listed version whose folder went missing comes back
+    fs.rmSync(dirOf(work, 'one', '2.0.0'), { recursive: true });
     syncCodeSetup(personal, work);
-    const base = path.join(work, 'plugins', 'cache', 'market', 'one');
-    assert.deepEqual(fs.readdirSync(path.join(base, '1.0.0')), ['local.txt']);
-    assert.equal(fs.readFileSync(path.join(base, '2.0.0', 'b.txt'), 'utf8'), 'new');
-    assert.equal(fs.readdirSync(base).some((name) => name.includes('.tmp')), false);
+    assert.deepEqual(fs.readdirSync(dirOf(work, 'one', '2.0.0')), ['a.txt']);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -148,5 +151,51 @@ test('copies CLAUDE.md, rules and hooks that the other account lacks, never over
     fs.writeFileSync(path.join(work, 'CLAUDE.md'), 'edited');
     assert.equal(syncCodeSetup(personal, work).instructions, 0);
     assert.equal(fs.readFileSync(path.join(work, 'CLAUDE.md'), 'utf8'), 'edited');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an account without a limit of its own keeps chats as long as the one it shares them with', () => {
+  const { root, personal, work } = setupPair();
+  const settingsOf = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+  const write = (dir, value) => fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(value));
+  try {
+    // Claude Code deletes chats after 30 days unless told otherwise, also in a folder that other accounts use too.
+    write(personal, { cleanupPeriodDays: 3650 });
+    write(work, { theme: 'dark' });
+    assert.equal(syncCodeSetup(personal, work).settings, 1);
+    assert.deepEqual(settingsOf(work), { theme: 'dark', cleanupPeriodDays: 3650 });
+    assert.equal(syncCodeSetup(personal, work).settings, 0);
+    write(work, { cleanupPeriodDays: 90 }); // chosen for this account
+    assert.equal(syncCodeSetup(personal, work).settings, 0);
+    assert.deepEqual(settingsOf(work), { cleanupPeriodDays: 90 });
+    write(personal, { cleanupPeriodDays: 7 }); // shorter than the default: never spread
+    write(work, { theme: 'dark' });
+    assert.equal(syncCodeSetup(personal, work).settings, 0);
+    assert.deepEqual(settingsOf(work), { theme: 'dark' });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('only listed marketplaces are copied, and copies this sync once left behind are removed', () => {
+  const { root, personal, work } = setupPair();
+  const put = (dir, ...names) => { fs.mkdirSync(path.join(dir, ...names), { recursive: true }); fs.writeFileSync(path.join(dir, ...names, 'f.txt'), 'x'); };
+  const leftover = 'market.backup.sync-15c97ab4-3878-45b0-a5b8-7b91f2428ead.tmp';
+  try {
+    // Claude Code downloads into temp_git_... and swaps marketplaces through .staging
+    put(personal, 'plugins', 'cache', 'temp_git_1793839392513_as3aca', '.git');
+    put(personal, 'plugins', 'marketplaces', 'market');
+    put(personal, 'plugins', 'marketplaces', 'market.staging');
+    fs.writeFileSync(path.join(personal, 'plugins', 'known_marketplaces.json'),
+      JSON.stringify({ market: { installLocation: path.join(personal, 'plugins', 'marketplaces', 'market') } }));
+    put(personal, 'plugins', 'marketplaces', leftover);
+    put(work, 'plugins', 'marketplaces', leftover);
+    put(work, 'plugins', 'cache', 'market', 'two', `1.0.0.${leftover.slice(14)}`);
+    const old = new Date(Date.now() - 3 * 864e5);
+    fs.utimesSync(path.join(work, 'plugins', 'marketplaces', leftover), old, old);
+    syncCodeSetup(personal, work);
+    assert.deepEqual(fs.readdirSync(path.join(work, 'plugins', 'cache')), ['market']);
+    assert.deepEqual(fs.readdirSync(path.join(work, 'plugins', 'marketplaces')), ['market']);
+    // a copy that is not old may still be in progress
+    assert.equal(fs.readdirSync(path.join(work, 'plugins', 'cache', 'market', 'two')).length, 1);
+    assert.equal(fs.existsSync(path.join(personal, 'plugins', 'marketplaces', leftover)), true); // the source is only read
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

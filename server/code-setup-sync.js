@@ -31,20 +31,19 @@ function writeJsonIfChanged(file, loaded, next, stateDir) {
   return () => { if (previous) writeFileAtomic(file, previous); else fs.rmSync(file, { force: true }); };
 }
 
-// Lists missing copy units below `from`: entries `depth` levels down (the plugin cache is
-// marketplace/plugin/version). Existing units are skipped without walking their contents.
-function missingUnits(from, to, depth) {
-  const units = [];
-  const walk = (src, dst, level) => {
-    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-      const s = path.join(src, entry.name);
-      const d = path.join(dst, entry.name);
-      if (!fs.existsSync(d)) units.push([s, d]);
-      else if (entry.isDirectory() && level + 1 < depth) walk(s, d, level + 1);
-    }
-  };
-  walk(from, to, 0);
-  return units;
+const DEFAULT_CLEANUP_DAYS = 30; // Claude Code's own default for cleanupPeriodDays
+const unfinished = (name) => name.endsWith('.tmp') || name.includes('.sync-');
+
+/** Removes copies an earlier sync left behind when it was stopped. Younger ones may still be in progress. */
+function removeAbandonedCopies(dir, depth, now = Date.now()) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const entry of entries) {
+    const item = path.join(dir, entry.name);
+    if (/\.sync-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/.test(entry.name)) {
+      try { if (now - fs.lstatSync(item).mtimeMs > 864e5) fs.rmSync(item, { recursive: true, force: true }); } catch { /* next time */ }
+    } else if (depth > 1 && entry.isDirectory()) removeAbandonedCopies(item, depth - 1, now);
+  }
 }
 
 function remap(location, source, target) {
@@ -100,6 +99,12 @@ export function syncCodeSetup(source, target, { stateDir } = {}) {
     settings += Object.keys(merged).length - Object.keys(targetSettings[key] || {}).length;
     targetSettings[key] = merged;
   }
+  // Accounts share one chat folder, and each account's Claude Code deletes what is older than its own limit there.
+  // An account that never set one takes over a longer limit, or it would delete the other accounts' chats after 30 days.
+  if (targetSettings.cleanupPeriodDays === undefined && sourceSettings.cleanupPeriodDays > DEFAULT_CLEANUP_DAYS) {
+    targetSettings.cleanupPeriodDays = sourceSettings.cleanupPeriodDays;
+    settings++;
+  }
 
   // Phase 2: copy files (never overwrites). Each unit is copied to a temp name and renamed, so a
   // crash never leaves a half-copied folder. Phase 3: write the JSON indexes last. Any failure
@@ -122,19 +127,25 @@ export function syncCodeSetup(source, target, { stateDir } = {}) {
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   };
   try {
-    for (const [name, depth] of /** @type {[string, number][]} */ ([['cache', 3], ['marketplaces', 1]])) {
-      const from = path.join(sourcePlugins, name);
-      if (!fs.existsSync(from)) continue;
-      for (const [s, d] of missingUnits(from, path.join(targetPlugins, name), depth)) copyUnit(s, d);
+    removeAbandonedCopies(path.join(targetPlugins, 'cache'), 3); // marketplace/plugin/version
+    removeAbandonedCopies(path.join(targetPlugins, 'marketplaces'), 1);
+    // Only the folders the target's own lists name. Every update leaves the outdated version behind, and Claude Code
+    // deletes it after some days: copying whatever another account still has would bring all of them back for ever.
+    const listed = [...Object.values(targetInstalled.plugins).flat().map((entry) => entry?.installPath),
+      ...Object.values(targetKnown).map((marketplace) => marketplace?.installLocation)];
+    for (const to of new Set(listed)) {
+      const from = remap(to, targetPlugins, sourcePlugins);
+      if (typeof to === 'string' && from !== to && !fs.existsSync(to) && fs.existsSync(from)) copyUnit(from, to);
     }
     // Skills, slash commands and subagents are plain files, so they are copied the same way: missing entries only.
     const counts = { skills: 0, commands: 0, agents: 0 };
     for (const kind of /** @type {('skills'|'commands'|'agents')[]} */ (['skills', 'commands', 'agents'])) {
       const from = path.join(source, kind);
+      removeAbandonedCopies(path.join(target, kind), 1);
       if (!fs.existsSync(from)) continue;
       for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
         if (kind === 'skills' && entry.name === 'synced') continue; // account-managed skills remain account-specific
-        if (entry.name.endsWith('.tmp') || entry.name.includes('.sync-')) continue;
+        if (unfinished(entry.name)) continue;
         const destination = path.join(target, kind, entry.name);
         if (fs.existsSync(destination)) continue;
         copyUnit(path.join(from, entry.name), destination);
@@ -147,9 +158,10 @@ export function syncCodeSetup(source, target, { stateDir } = {}) {
     if (fs.existsSync(claudeMd) && !fs.existsSync(path.join(target, 'CLAUDE.md'))) { copyUnit(claudeMd, path.join(target, 'CLAUDE.md')); instructions++; }
     for (const kind of ['rules', 'hooks']) {
       const from = path.join(source, kind);
+      removeAbandonedCopies(path.join(target, kind), 1);
       if (!fs.existsSync(from)) continue;
       for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-        if (entry.name.endsWith('.tmp') || entry.name.includes('.sync-') || entry.name === '__pycache__') continue;
+        if (unfinished(entry.name) || entry.name === '__pycache__') continue;
         const destination = path.join(target, kind, entry.name);
         if (fs.existsSync(destination)) continue;
         copyUnit(path.join(from, entry.name), destination);
