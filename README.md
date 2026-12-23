@@ -84,7 +84,7 @@ Docker limits:
 ## Accounts
 
 The dashboard finds `~/.claude` (Personal) and `~/.claude-work` (Work, if it exists) by itself.
-Use **Add account** in the sidebar for others: give it a name and the account's Claude config folder
+Use **Add account** above the account list for others: give it a name and the account's Claude config folder
 (its `CLAUDE_CONFIG_DIR`). Log in there once with Claude Code first. The list is saved in
 `~/.claude-usage-dashboard.json`, and usage history in `~/.claude-usage-history.json`
 (or in `DATA_DIR` if you set it).
@@ -95,7 +95,7 @@ On Windows, [scripts/claude-work.cmd](scripts/claude-work.cmd) launches Claude D
 
 ## Claude Desktop accounts
 
-Every Claude Desktop profile on this computer keeps the same local Code chats: new chats, later messages, names, stars, archive state, and the sidebar groups with their order. On Windows these are Personal, Work and every profile under `%LOCALAPPDATA%\ClaudeProfiles`. It happens by itself while the dashboard runs: about every ten seconds, right after a Claude window closes, and before a launcher opens one. The latest change counts, whichever account it was made in. Set `DESKTOP_AUTO_SYNC=0` to turn it off.
+Every Claude Desktop profile on this computer keeps the same local Code chats: new chats, later messages, names, stars, archive state, and the sidebar groups with their order. On Windows these are Personal, Work and every profile under `%LOCALAPPDATA%\ClaudeProfiles`. It happens by itself while the dashboard runs: about every ten seconds (once a minute for a chat that keeps changing), right after a Claude window closes, and before a launcher opens one. The latest change counts, whichever account it was made in. Set `DESKTOP_AUTO_SYNC=0` to turn it off.
 
 Claude Desktop reads its chats and sidebar only while it starts. An open window therefore does not show what changed in other accounts until its next start. Its row in the dashboard says how many changes are waiting and offers **Restart window** (Windows). The restart waits until the window has saved everything and is refused while a chat is working; terminals, previews and scheduled prompts in that window stop.
 
