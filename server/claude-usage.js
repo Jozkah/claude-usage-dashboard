@@ -1,5 +1,6 @@
 import { credentialsExpired } from './account-utils.js';
 import { readCredentials, refreshCredentials, refreshProblem } from './credentials.js';
+import { loginTrouble } from './login-renewal.js';
 import { rateLimited } from './usage-schedule.js';
 
 // Usage of a Claude account, from the endpoint behind Claude Code's /usage. It is undocumented, so every failure
@@ -44,15 +45,6 @@ function planLabel(creds) {
   return type.charAt(0).toUpperCase() + type.slice(1);
 }
 
-const USE_SIGN_IN = 'Use "Sign in for usage" once; usage then updates by itself.';
-/** Why the login does not work, and whether a person has to do something about it. */
-function loginTrouble(problem) {
-  if (problem?.kind === 'offline') return { status: 'error', message: `Could not renew the login (${problem.reason}). Trying again in a minute.` };
-  if (problem?.kind === 'readonly') return { status: 'expired', message: 'Login expired. It cannot be renewed here because its folder is read-only, so open Claude Code with this account.' };
-  if (problem?.reason) return { status: 'expired', message: `Anthropic rejected the saved login (${problem.reason}). ${USE_SIGN_IN}` };
-  return { status: 'expired', message: `Login expired and could not be renewed automatically. ${USE_SIGN_IN}` };
-}
-
 const NO_SEAT = {
   status: 'no_seat',
   message: 'This account has no seat in its team right now, so Claude Code does not work with it. A team admin can assign one; its usage then shows up here within a few minutes.',
@@ -78,7 +70,7 @@ export async function fetchClaudeStatus(acc, { fetchImpl = fetch, now = Date.now
     creds = { ...creds, ...fresh };
     return true;
   };
-  const signedOut = () => ({ ...base, plan, ...loginTrouble(refresh ? refreshProblem(acc.configDir) : null) });
+  const signedOut = () => ({ ...base, plan, ...loginTrouble(refresh ? refreshProblem(acc.configDir) : null, 'Anthropic', 'Claude Code') });
   if (credentialsExpired(creds, now()) && !(await renew())) return signedOut();
 
   // One timeout covers connecting AND reading the body.

@@ -27,8 +27,9 @@ export function parseCursorUsage(data) {
   const plan = data && typeof data === 'object' ? data.planUsage : null;
   const start = epoch(data?.billingCycleStart);
   const end = epoch(data?.billingCycleEnd);
+  const [period, name] = end - start <= 8 * 864e5 ? ['seven_day', 'Weekly'] : ['monthly', 'Monthly'];
   const windows = [];
-  for (const [field, key, label] of [['totalPercentUsed', 'monthly', 'Monthly · total'], ['autoPercentUsed', 'monthly_auto', 'Monthly · auto'], ['apiPercentUsed', 'monthly_api', 'Monthly · API']]) {
+  for (const [field, key, label] of [['totalPercentUsed', period, `${name} · total`], ['autoPercentUsed', `${period}_auto`, `${name} · auto`], ['apiPercentUsed', `${period}_api`, `${name} · API`]]) {
     const v = plan && plan[field];
     if (typeof v !== 'number' || !Number.isFinite(v)) continue;
     windows.push({

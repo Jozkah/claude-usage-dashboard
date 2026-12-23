@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createLoginRenewal } from './login-renewal.js';
+import { createLoginRenewal, loginTrouble } from './login-renewal.js';
 import { rateLimited } from './usage-schedule.js';
 
 // Codex (ChatGPT sign-in) usage. The CLI keeps its login in <CODEX_HOME>/auth.json; the ChatGPT backend reports the
@@ -103,9 +103,13 @@ export async function fetchCodexStatus(acc, { fetchImpl = fetch, now = Date.now,
   if (!auth) {
     return { ...base, status: 'no_login', message: 'No Codex ChatGPT login found in this folder. Run "codex login" once with this account.' };
   }
+  const signedOut = () => {
+    const problem = refresh && renewal.problem(acc.configDir);
+    return { ...base, ...(problem ? loginTrouble(problem, 'OpenAI', 'Codex') : { status: 'expired', message: CODEX_EXPIRED_MESSAGE }) };
+  };
   if (auth.expiresAt && auth.expiresAt < now()) {
     const fresh = refresh ? await refresh(acc.configDir, auth, { fetchImpl, now }) : null;
-    if (fresh) auth = fresh; else return { ...base, status: 'expired', message: CODEX_EXPIRED_MESSAGE };
+    if (fresh) auth = fresh; else return signedOut();
   }
 
   const ctl = new AbortController();
@@ -121,7 +125,7 @@ export async function fetchCodexStatus(acc, { fetchImpl = fetch, now = Date.now,
       const fresh = await refresh(acc.configDir, auth, { fetchImpl, now });
       if (fresh && fresh.accessToken !== auth.accessToken) res = await call(fresh);
     }
-    if (res.status === 401) return { ...base, status: 'expired', message: CODEX_EXPIRED_MESSAGE };
+    if (res.status === 401) return signedOut();
     if (res.status === 403) {
       return { ...base, status: 'error', message: 'ChatGPT refused the usage request (HTTP 403). This account may not expose Codex usage.' };
     }

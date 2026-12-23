@@ -58,7 +58,7 @@ test('fetches usage with the bearer token and account header', async () => {
 });
 
 test('reports expired, missing, refused, rate-limited and broken responses without throwing', async () => {
-  const expired = await fetchCodexStatus(acc(home(good(NOW / 1000 - 10))), { now: () => NOW, fetchImpl: () => { throw new Error('must not call'); } });
+  const expired = await fetchCodexStatus(acc(home(good(NOW / 1000 - 10))), { now: () => NOW, refresh: null, fetchImpl: () => { throw new Error('must not call'); } });
   assert.equal(expired.status, 'expired');
   assert.equal(expired.message, CODEX_EXPIRED_MESSAGE);
   assert.equal((await fetchCodexStatus(acc(home(null)), { now: () => NOW })).status, 'no_login');
@@ -140,4 +140,14 @@ test('status renews an expired login, retries once on 401, and stays read-only w
   const dir3 = home(expiredAuth());
   const off = await fetchCodexStatus(acc(dir3), { now: () => NOW, refresh: null, fetchImpl: () => { throw new Error('must not call'); } });
   assert.equal(off.status, 'expired');
+});
+
+test('says whether an expired login needs a person or just a connection', async () => {
+  const run = (fetchImpl) => fetchCodexStatus(acc(home(expiredAuth())), { now: () => NOW, fetchImpl });
+  const offline = await run(async () => { throw new Error('getaddrinfo ENOTFOUND'); });
+  assert.equal(offline.status, 'error');
+  assert.match(offline.message, /could not renew the login \(getaddrinfo ENOTFOUND\)/i);
+  const refused = await run(reply(401, { error: { message: 'refresh token was already used' } }));
+  assert.equal(refused.status, 'expired');
+  assert.match(refused.message, /already used.*Sign in for usage/);
 });

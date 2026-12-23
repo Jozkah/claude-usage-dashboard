@@ -19,7 +19,7 @@ export interface ChatSession {
   pauseUntil?: number;
 }
 
-export type AccountStatus = 'ok' | 'no_login' | 'expired' | 'error';
+export type AccountStatus = 'ok' | 'no_login' | 'expired' | 'no_seat' | 'error';
 
 export interface Account {
   id: string;
@@ -34,13 +34,14 @@ export interface Account {
   planUnknown?: boolean;
   status: AccountStatus;
   authStatus?: AccountStatus;
+  /** When the server asks again after the service refused because of too many requests. */
   retryAt?: number;
   nextPollAt?: number | null;
   message?: string;
   windows?: UsageWindow[];
   sessions?: ChatSession[];
-  /** Its Claude Desktop window, while that is open. `waiting`: changes from other accounts it does not show yet; `working`: chats running in it. */
-  desktop?: { waiting: number; working: number; canRestart: boolean };
+  /** Its Claude Desktop. `waiting`: changes from other accounts the open window does not show yet; `working`: chats running in it; `signIn`: its sign-in is too old for new chats. */
+  desktop?: { waiting: number; working: number; canRestart: boolean; signIn: boolean };
   stale?: boolean;
   staleMessage?: string;
 }

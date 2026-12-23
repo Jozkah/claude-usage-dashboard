@@ -11,6 +11,15 @@ const RETRY_MS = { refused: 10 * 60_000, readonly: 10 * 60_000, offline: 60_000 
 const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const reasonOf = (body) => [body?.error_description, body?.error?.message, body?.error].find((text) => typeof text === 'string' && text);
 
+const USE_SIGN_IN = 'Use "Sign in for usage" once; usage then updates by itself.';
+/** Status of an account whose login does not work: why, and whether a person has to do something about it. */
+export function loginTrouble(problem, service, tool) {
+  if (problem?.kind === 'offline') return { status: 'error', message: `Could not renew the login (${problem.reason}). Trying again in a minute.` };
+  if (problem?.kind === 'readonly') return { status: 'expired', message: `Login expired. It cannot be renewed here because its folder is read-only, so open ${tool} with this account.` };
+  if (problem?.reason) return { status: 'expired', message: `${service} rejected the saved login (${problem.reason}). ${USE_SIGN_IN}` };
+  return { status: 'expired', message: `Login expired and could not be renewed automatically. ${USE_SIGN_IN}` };
+}
+
 /** @typedef {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number, retryMs?: number, writeFile?: (file: string, text: string) => unknown }} RenewOptions */
 
 async function canSave(file) {

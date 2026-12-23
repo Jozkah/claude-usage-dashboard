@@ -64,19 +64,49 @@ export function fmtAgo(ms: number): string {
   return `${Math.floor(h / 24)}d ago`;
 }
 
-/** Percentage points left on the tightest of the two main windows. */
+/** A share in percent. One that is not complete never reads as 100%. */
+export function fmtShare(part: number, whole: number): string {
+  if (!(whole > 0)) return '–';
+  const share = (part / whole) * 100;
+  if (share >= 99.5 && share < 100) return `${Math.min(99.9, Math.round(share * 10) / 10)}%`;
+  return `${share.toFixed(share < 10 ? 1 : 0)}%`;
+}
+
 /** True for an account that reads fine but has used nothing in any window and has no chat running. */
 export function isIdle(a: Account): boolean {
   const ws = a.windows ?? [];
   return a.status === 'ok' && ws.length > 0 && ws.every((w) => w.used === 0) && !(a.sessions ?? []).some((s) => s.working);
 }
 
+/** Percentage points left on the tightest of the two main windows. */
 export function headroom(a: Account): number {
-  const ws = a.windows ?? [];
+  const ws = (a.windows ?? []).filter((w) => !w.expired);
   const main = ws.filter((w) => w.key === 'five_hour' || w.key === 'seven_day');
   const use = main.length ? main : ws;
   if (!use.length) return 0;
   return Math.min(...use.map((w) => 100 - w.used));
+}
+
+/** True when the numbers of an account are current, so they can be compared with those of others. */
+const isLive = (a: Account) => a.status === 'ok' && !a.stale && (a.windows ?? []).some((w) => !w.expired);
+
+/** The account with the most room left, when there is a choice. */
+export function bestAccount(accounts: Account[]): Account | undefined {
+  const live = accounts.filter(isLive);
+  if (live.length < 2) return undefined;
+  const best = live.reduce((m, a) => (headroom(a) > headroom(m) ? a : m));
+  return headroom(best) > 0 ? best : undefined;
+}
+
+/** Percent used of the limit that is closest to its end, over all accounts with current numbers. */
+export function tightest(accounts: Account[]): number | null {
+  const used = accounts.filter(isLive).flatMap((a) => (a.windows ?? []).filter((w) => !w.expired).map((w) => w.used));
+  return used.length ? Math.max(...used) : null;
+}
+
+/** Sentence that says when the server asks a service again that refused because of too many requests. */
+export function retryNote(a: Account, now: number): string {
+  return a.retryAt && a.retryAt > now ? ` Next try in ${Math.ceil((a.retryAt - now) / 60e3)}\u00a0min.` : '';
 }
 
 export function mainWindows(a: Account): UsageWindow[] {
