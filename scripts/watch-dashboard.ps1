@@ -40,10 +40,34 @@ function Resolve-Tool([string]$name, [string[]]$extensions) {
   return $null
 }
 
+# After the project folder was moved, sign-in would still start the script at its old place. Point this
+# dashboard's own autostart entries here again; entries that work are left alone.
+function Repair-Autostart {
+  $script = Join-Path $PSScriptRoot 'start-dashboard.ps1'
+  $isLost = { param($text) $text -match '"([^"]+\\start-dashboard\.ps1)"' -and -not (Test-Path -LiteralPath $Matches[1]) }
+  $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+  $entry = (Get-ItemProperty -Path $run -ErrorAction SilentlyContinue).ClaudeUsageDashboard
+  if (. $isLost $entry) {
+    Set-ItemProperty -Path $run -Name 'ClaudeUsageDashboard' -Value $entry.Replace($Matches[1], $script)
+    Write-WatchLog "Autostart entry corrected: $($Matches[1]) no longer exists."
+  }
+  foreach ($task in @(Get-ScheduledTask -TaskPath '\' -ErrorAction SilentlyContinue)) {
+    foreach ($action in @($task.Actions | Where-Object { $_.Arguments })) {
+      if (-not (. $isLost $action.Arguments)) { continue }
+      $action.Arguments = $action.Arguments.Replace($Matches[1], $script)
+      $task | Set-ScheduledTask | Out-Null
+      Write-WatchLog "Scheduled task '$($task.TaskName)' corrected: $($Matches[1]) no longer exists."
+    }
+  }
+}
+
 $child = $null
 $failures = 0
 try {
   $env:NO_OPEN = '1'
+  # Started by the launcher of one account; the server must not take over that account's folder.
+  Remove-Item Env:CLAUDE_CONFIG_DIR -ErrorAction SilentlyContinue
+  try { Repair-Autostart } catch { Write-WatchLog "Autostart check: $($_.Exception.Message)" }
   while ($true) {
     try {
       $node = Resolve-Tool 'node' @('node.exe')
