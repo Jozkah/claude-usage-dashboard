@@ -34,9 +34,12 @@ function readSlice(file, start, length) {
   } finally { fs.closeSync(fd); }
 }
 
-/** Last turn event in the tail: 'busy' while a task started and has not completed, else 'waiting'. */
-export function turnState(tail) {
-  let state = 'waiting';
+/**
+ * Last turn event in the tail: 'busy' while a task started and has not completed, else 'waiting'. A tail that is not the
+ * whole file and has no such event is the middle of a long turn: the end of a turn is always written behind its output.
+ */
+export function turnState(tail, whole = true) {
+  let state = whole ? 'waiting' : 'busy';
   for (const line of tail.split('\n')) {
     if (!line.includes('"task_started"') && !line.includes('"task_complete"') && !line.includes('"turn_aborted"')) continue;
     if (line.includes('"task_started"')) state = 'busy';
@@ -84,7 +87,7 @@ export function createCodexSessionReader({ now = Date.now } = {}) {
         if (first.type === 'session_meta' && first.payload?.source?.subagent) return [];
       } catch { /* damaged metadata: retain the chat */ }
       let busy = false;
-      try { busy = t - mtime <= WORKING_WINDOW_MS && turnState(readSlice(file, Math.max(0, size - TAIL_BYTES), Math.min(size, TAIL_BYTES))) === 'busy'; } catch { /* unreadable: treat as waiting */ }
+      try { busy = t - mtime <= WORKING_WINDOW_MS && turnState(readSlice(file, Math.max(0, size - TAIL_BYTES), Math.min(size, TAIL_BYTES)), size <= TAIL_BYTES) === 'busy'; } catch { /* unreadable: treat as waiting */ }
       if (!folders.has(file)) {
         let folder = null;
         try {
