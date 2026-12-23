@@ -490,6 +490,22 @@ scenario('a copy whose folder is gone takes the folder of a copy that still open
   assert.deepEqual([w.read('personal', CLI.b).worktreePath, w.read('personal', CLI.b).worktreeName], [worktree, 'tree']);
 }, ['personal', 'work']);
 
+scenario('a chat started inside a worktree that is gone learns its project, so that Desktop can go on with it', (w) => {
+  const project = path.join(w.root, 'project');
+  const tree = (name) => path.join(project, '.claude', 'worktrees', name);
+  fs.mkdirSync(tree('bold-pike-0a1b2c'), { recursive: true });
+  const places = { [CHAT]: tree('calm-euler-0a1b2c'), [CLI.b]: tree('bold-pike-0a1b2c'), [CLI.c]: path.join(w.root, 'moved', '.claude', 'worktrees', 'calm-euler-0a1b2c') };
+  for (const id of ['personal', 'work']) for (const [chat, cwd] of Object.entries(places)) w.save(id, turns(1, 0, { cwd, originCwd: cwd, cliSessionId: chat }), chat);
+  w.clock = 5;
+  assert.deepEqual(w.sync().updated, { personal: 1, work: 1 });
+  const { cwd, originCwd, worktreePath, worktreeName, branch } = w.read('work');
+  assert.deepEqual({ cwd, originCwd, worktreePath, worktreeName, branch },
+    { cwd: places[CHAT], originCwd: project, worktreePath: places[CHAT], worktreeName: 'calm-euler-0a1b2c', branch: 'claude/calm-euler-0a1b2c' });
+  assert.equal(listBackups(w.file('work'), 'sync', w).length, 1);
+  w.clock = 10;
+  assert.deepEqual(w.sync().updated, { personal: 0, work: 0 });
+}, ['personal', 'work']);
+
 scenario('every folder of the signed-in accounts takes part, folders of former accounts do not', (w) => {
   const second = path.join(w.profiles.work, 'claude-code-sessions', 'second', 'org');
   const former = path.join(w.profiles.work, 'claude-code-sessions', 'former', 'org');

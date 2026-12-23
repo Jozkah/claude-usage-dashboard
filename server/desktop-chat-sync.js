@@ -24,6 +24,7 @@ const RUNNING = new Set(['turnOpenAt', 'turnOpenFor', 'interruptedByQuitAt', 'in
   'interruptedUnseenResume', 'interruptedAgentsOnly', 'interruptedAtPermissionsCard', 'quitCutOthersTurn', 'stoppedLoopsEndAt',
   'leftRunning', 'queuedSideSessionNotes', 'sideSessionReportOwed']);
 const PLACE = ['cwd', 'originCwd', 'worktreePath', 'worktreeName', 'branch', 'sourceBranch'];
+const IN_WORKTREE = /^(.+?)[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)$/;
 
 // What the person decides about a chat, apart from talking in it. `time` is the field that says when, if Desktop keeps one.
 const CHOICES = {
@@ -158,6 +159,17 @@ export function syncDesktopChats(profiles, { index = createChatIndex(), startedA
   // How well a chat opens: its folder is there, Desktop knows the worktree to rebuild, or neither.
   const placeRank = (facts) => !facts.cwd ? 0 : folderExists(facts.cwd) ? 2 : facts.worktreePath ? 1 : 0;
 
+  /**
+   * A chat that was started inside a worktree, for example by the chat of that worktree, does not know its project. When the
+   * worktree is gone, Desktop refuses to go on with it. With these fields it makes a new worktree, or uses the project folder.
+   * @param {Record<string, any>} facts
+   */
+  const lostProject = ({ cwd, originCwd, worktreePath, branch }) => {
+    if (!cwd || cwd !== originCwd || worktreePath || branch) return null;
+    const [, project, name] = IN_WORKTREE.exec(cwd) || [];
+    return project && !folderExists(cwd) && folderExists(project) ? { originCwd: project, worktreePath: cwd, worktreeName: name, branch: `claude/${name}` } : null;
+  };
+
   const syncChat = (name) => {
     const uuid = name.slice('local_'.length, -'.json'.length).toLowerCase();
     const copies = [];
@@ -222,6 +234,7 @@ export function syncDesktopChats(profiles, { index = createChatIndex(), startedA
       if (own && behind) for (const [field, value] of Object.entries(own)) if (OWN.test(field)) next[field] = value;
       for (const kind of KINDS) if (agreed[kind]) put(next, CHOICES[kind].fields, agreed[kind]);
       if (badPlace(next)) put(next, PLACE, place.facts);
+      Object.assign(next, lostProject(next));
       const head = headOf(next);
       if (head) next.branch = head;
       if (focus) next.lastFocusedAt = focus;
@@ -278,7 +291,8 @@ export function syncDesktopChats(profiles, { index = createChatIndex(), startedA
           const behind = isBehind(copy);
           const choices = outdated(copy.facts);
           const head = started ? null : headOf(copy.facts);
-          if (!behind && !choices.length && !badPlace(copy.facts) && (!head || head === copy.facts.branch)) continue;
+          const lost = !!lostProject(copy.facts);
+          if (!behind && !choices.length && !lost && !badPlace(copy.facts) && (!head || head === copy.facts.branch)) continue;
           if (time - copy.mtimeMs < settleMs && (started || !choices.length)) continue;
           if (behind) keepTranscript(copy);
           const own = readRecord(file);
@@ -286,7 +300,7 @@ export function syncDesktopChats(profiles, { index = createChatIndex(), startedA
           if (JSON.stringify(next) === JSON.stringify(own)) continue;
           // Progress in the same conversation replaces nothing worth keeping; anything else can be looked up later.
           const turnsLost = Number(copy.facts.completedTurns) > Number(newest.facts.completedTurns);
-          if (choices.length || (behind && (turnsLost || copy.facts.cliSessionId !== newest.facts.cliSessionId))) {
+          if (choices.length || lost || (behind && (turnsLost || copy.facts.cliSessionId !== newest.facts.cliSessionId))) {
             createBackup(file, 'sync', { stateDir, content: JSON.stringify(portable(own)) });
           }
           write(id, file, chat, next);
