@@ -26,7 +26,9 @@ export function openCommand(profile, platform = process.platform) {
  */
 export function runLauncher([command, args], { env = process.env, waitMs = 10_000 } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { env, detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
+    // Never `detached`: Windows then gives PowerShell no console, and it ends at once as if all went well, without running
+    // anything. What a launcher opens stays open after the dashboard has ended either way.
+    const child = spawn(command, args, { env, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
     const timer = setTimeout(() => resolve(undefined), waitMs);
     let errors = '';
     child.stderr.setEncoding('utf8').on('data', (text) => { errors += text; });

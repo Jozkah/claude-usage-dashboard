@@ -20,6 +20,10 @@ test('a launcher that fails reports its own words, not a success', async () => {
   await assert.rejects(runLauncher(['no-such-program-here', []]), /ENOENT/);
 });
 
+test('PowerShell really runs what it is given', { skip: process.platform !== 'win32' }, async () => {
+  await assert.rejects(runLauncher(['powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', 'exit 3']]), /ended with code 3/);
+});
+
 test('a launcher that succeeds or is still busy counts as started', async () => {
   await runLauncher(node(''));
   const started = Date.now();
