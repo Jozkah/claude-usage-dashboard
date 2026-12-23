@@ -63,7 +63,7 @@ function Chats({ a }: { a: Account }) {
     <ul className="flex flex-col gap-1.5">
       {shown.map((s) => (
         <li key={s.id} className="flex min-w-0 items-center gap-2 text-[13px]">
-          <span title={s.state === 'paused' ? '5-hour limit reached' : s.state === 'waiting' ? 'Waiting' : 'Working'} className={`block size-[7px] shrink-0 rounded-full ${s.state === 'paused' ? 'bg-bad' : s.state === 'waiting' ? 'bg-warn' : 'bg-good'}`} />
+          <span title={s.state === 'paused' ? 'Usage limit reached' : s.state === 'waiting' ? 'Waiting' : 'Working'} className={`block size-[7px] shrink-0 rounded-full ${s.state === 'paused' ? 'bg-bad' : s.state === 'waiting' ? 'bg-warn' : 'bg-good'}`} />
           <span className="min-w-0 flex-1 truncate">{s.name || s.folder || 'Untitled chat'}</span>
           <span className="ml-auto shrink-0 text-[11.5px] text-subtle-fg">{s.state === 'paused' ? 'limit paused' : s.state === 'waiting' ? 'waiting' : 'working'}</span>
         </li>

@@ -199,6 +199,15 @@ export function findDesktopProfiles({ platform = process.platform, home = os.hom
   throw new Error('Desktop session sync currently supports Windows and macOS.');
 }
 
+/** Where the Claude Desktop of a profile writes its logs. The installed app (Personal) has moved them out of its profile. */
+export function desktopLogFolder(id, profile, local = process.env.LOCALAPPDATA) {
+  const own = path.join(profile, 'logs');
+  if (id !== 'personal' || !local) return own;
+  const installed = path.join(local, 'Claude', 'logs');
+  const changedAt = (folder) => fs.statSync(path.join(folder, 'main.log'), { throwIfNoEntry: false })?.mtimeMs || 0;
+  return changedAt(installed) > changedAt(own) ? installed : own;
+}
+
 /**
  * Whether Claude Desktop noted that the sign-in of this profile is too old. It then gets no new tokens, so chats fail
  * to start with "Your sign-in has expired" until a person logs out and in again; Desktop removes the note after that.

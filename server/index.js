@@ -28,7 +28,7 @@ import { createUsageReader } from './usage-reader.js';
 import { fetchClaudeStatus, CLAUDE_WINDOWS } from './claude-usage.js';
 import { activeSessionState } from './session-activity.js';
 import { shareLocalChats } from './chat-sharing.js';
-import { findDesktopProfiles, desktopNeedsSignIn } from './desktop-profiles.js';
+import { findDesktopProfiles, desktopLogFolder, desktopNeedsSignIn } from './desktop-profiles.js';
 import { openDesktop } from './desktop-window.js';
 import { openMacTerminal } from './mac-launch.js';
 import { desktopLabelSyncStatus } from './desktop-label-sync.js';
@@ -471,8 +471,8 @@ async function handler(req, res) {
         try { profiles = findDesktopProfiles(); } catch { /* Desktop not installed */ }
       }
       const pausedFor = (account) => {
-        const profile = profiles[desktopIdOf(account)];
-        return profile ? readDesktopLimits(profile) : new Map();
+        const id = desktopIdOf(account);
+        return profiles[id] ? readDesktopLimits(desktopLogFolder(id, profiles[id])) : new Map();
       };
       let sessionLists = MOCK ? [] : await Promise.all(accounts.map((account) => safeSessions(account, pausedFor(account))));
       if (process.platform === 'win32' && !MOCK && sessionLists.some((list) => list.some((session) => session.pid))) {

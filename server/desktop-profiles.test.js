@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createChatIndex, desktopNeedsSignIn, findDesktopProfiles, findMacDesktopProfiles, findWindowsDesktopProfiles } from './desktop-profiles.js';
+import { createChatIndex, desktopLogFolder, desktopNeedsSignIn, findDesktopProfiles, findMacDesktopProfiles, findWindowsDesktopProfiles } from './desktop-profiles.js';
 
 function profile() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-profile-'));
@@ -164,4 +164,22 @@ test('a profile whose sign-in is too old is recognized from its settings file', 
     fs.writeFileSync(file, '{"oauth:stale');
     assert.equal(desktopNeedsSignIn(root), false);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the log of the installed app is outside its profile, unless an older version still writes it there', () => {
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-logs-'));
+  try {
+    const folders = { own: path.join(local, 'profile', 'logs'), installed: path.join(local, 'Claude', 'logs') };
+    const write = (folder, minute) => {
+      fs.mkdirSync(folder, { recursive: true });
+      fs.writeFileSync(path.join(folder, 'main.log'), '');
+      fs.utimesSync(path.join(folder, 'main.log'), new Date(minute * 60e3), new Date(minute * 60e3));
+    };
+    const folderOf = (id) => desktopLogFolder(id, path.join(local, 'profile'), local);
+    assert.equal(folderOf('personal'), folders.own);
+    write(folders.own, 1); write(folders.installed, 2);
+    assert.deepEqual([folderOf('personal'), folderOf('work')], [folders.installed, folders.own]);
+    write(folders.own, 3);
+    assert.equal(folderOf('personal'), folders.own);
+  } finally { fs.rmSync(local, { recursive: true, force: true }); }
 });
