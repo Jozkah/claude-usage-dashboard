@@ -12,6 +12,13 @@ export function defaultStateDir() {
 }
 
 // Backups live outside Desktop's scan paths, in <state dir>/backups.
+let lastStamp = 0;
+/** The time as part of a file name. Never the same twice: these names tell which file is the oldest and goes first. */
+function nameStamp() {
+  lastStamp = Math.max(Date.now(), lastStamp + 1);
+  return new Date(lastStamp).toISOString().replace(/[:.]/g, '-');
+}
+
 export function backupsDir(stateDir) { return path.join(stateDir || defaultStateDir(), 'backups'); }
 
 function backupBase(file) {
@@ -47,7 +54,7 @@ export function listBackups(file, kind = '', { stateDir } = {}) {
 // that text is stored instead of a copy (chat records are mostly connector data nobody needs back).
 /** @param {string} file @param {string} [kind] @param {{ keep?: number, stateDir?: string, content?: string }} [options] */
 export function createBackup(file, kind = '', { keep = DEFAULT_KEEP, stateDir, content } = {}) {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const stamp = nameStamp();
   const label = kind ? `${kind}-` : '';
   const directory = content === undefined && fs.statSync(file).isDirectory();
   const dir = backupsDir(stateDir);
@@ -98,7 +105,7 @@ export function pruneOldChatBackups(dirs, { maxAgeMs = 30 * 86_400_000, now = Da
 export function moveToTrash(file, label, { stateDir, keep = 200 } = {}) {
   const dir = path.join(stateDir || defaultStateDir(), 'trash', label);
   fs.mkdirSync(dir, { recursive: true });
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const stamp = nameStamp();
   const base = `${stamp}-${backupBase(file)}`;
   let target;
   for (let counter = 0; ; counter++) {

@@ -11,11 +11,13 @@ test('backups land in the state dir backups folder, are unique and pruned', () =
     const state = path.join(root, 'state');
     const file = path.join(root, 'config.json');
     fs.writeFileSync(file, '{}');
-    const made = new Set();
-    for (let i = 0; i < 9; i++) made.add(createBackup(file, 'x', { keep: 3, stateDir: state }));
-    assert.equal(made.size, 9); // same-millisecond writes get distinct names
+    mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+    const made = [];
+    for (let i = 0; i < 9; i++) made.push(createBackup(file, 'x', { keep: 3, stateDir: state }));
+    mock.timers.reset();
+    assert.equal(new Set(made).size, 9); // same-millisecond writes get distinct names
     const kept = listBackups(file, 'x', { stateDir: state });
-    assert.equal(kept.length, 3);
+    assert.deepEqual(kept, made.slice(-3));
     assert.ok(kept.every((name) => name.startsWith(backupsDir(state))));
     assert.deepEqual(fs.readdirSync(root).sort(), ['config.json', 'state']);
     // Directories are backed up too, and a second file with the same name does not collide.
