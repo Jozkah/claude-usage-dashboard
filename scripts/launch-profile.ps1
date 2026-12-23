@@ -23,6 +23,8 @@ function Remove-OtherCopies([string]$folder, [string]$keep) {
     try { Remove-Item -LiteralPath $copy.FullName -Recurse -Force } catch { Write-LaunchLog "Could not remove $($copy.Name): $($_.Exception.Message)" }
   }
 }
+# Run from inside a Claude Code session, everything started here would get the account, folder and server of that session.
+if ($env:CLAUDECODE) { Get-ChildItem Env: | Where-Object { $_.Name -match '^(CLAUDE|ANTHROPIC_)' } | Remove-Item }
 try {
   # One launcher per profile at a time: clicking again while the first run is still copying must not pile up.
   $created = $false

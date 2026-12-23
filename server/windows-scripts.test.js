@@ -22,7 +22,7 @@ const PRETEND = `
   function Get-Command { }
   function Start-Sleep { }
   function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle, [switch]$PassThru)
-    if ($FilePath -like '*Claude.exe') { [Console]::WriteLine("$FilePath $ArgumentList CONFIG=$env:CLAUDE_CONFIG_DIR") }
+    if ($FilePath -like '*Claude.exe') { [Console]::WriteLine("$FilePath $ArgumentList CONFIG=$env:CLAUDE_CONFIG_DIR$(if ($env:CLAUDE_CODE_SESSION_ID -or $env:ANTHROPIC_BASE_URL) { ' OF ANOTHER SESSION' })") }
     if ($PassThru) { [pscustomobject]@{ HasExited = $false } | Add-Member -PassThru ScriptMethod Refresh { } } }
 `;
 
@@ -70,6 +70,11 @@ test('for a window that is already open the launcher only brings it to the front
 
 test('Work uses the Claude Code folder of the main account, whoever started the launcher', { skip }, () => withLauncher(async ({ launch }) => {
   assert.deepEqual(await launch('Work', { CLAUDE_CONFIG_DIR: 'C:\\somewhere\\else' }), ['~\\ClaudePortableWork\\2.0\\Claude.exe --user-data-dir="~\\ClaudeProfiles\\Work" CONFIG=']);
+}));
+
+test('a window opened from inside a Claude session gets nothing of that session', { skip }, () => withLauncher(async ({ launch }) => {
+  const session = { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'x', ANTHROPIC_BASE_URL: 'x', CLAUDE_CONFIG_DIR: 'x' };
+  assert.deepEqual(await launch('Work2', session), ['~\\ClaudePortableWork2\\2.0\\Claude.exe --user-data-dir="~\\ClaudeProfiles\\Work2" CONFIG=~\\.claude-work2']);
 }));
 
 test('autostart entries that point to a folder that is gone are corrected, others are left alone', { skip }, async () => {

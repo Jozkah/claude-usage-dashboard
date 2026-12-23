@@ -37,12 +37,12 @@ import { fetchCodexStatus } from './codex.js';
 import { fetchGrokStatus } from './grok.js';
 import { fetchCursorStatus } from './cursor.js';
 import { fetchOpenCodeStatus } from './opencode-go.js';
-import { CLI_PROVIDERS, isCliProvider, isClaudeAccount } from './cli-providers.js';
+import { CLI_PROVIDERS, folderVariable, isCliProvider, isClaudeAccount } from './cli-providers.js';
 import { createCodexSessionReader } from './codex-sessions.js';
 import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, streamFile, writeFileAtomic,
   parseAllowedHosts, hostAllowed, guardMutation, SECURITY_HEADERS } from './http-utils.js';
 import { slug, expandHome, normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints,
-  desktopProfileFor, loginEnv } from './account-utils.js';
+  desktopProfileFor, dropSessionVariables, terminalEnv } from './account-utils.js';
 import { createSessionReader } from './sessions.js';
 import { routeDesktopSessions } from './session-owner.js';
 import { createDesktopLimitReader } from './desktop-limit-events.js';
@@ -109,13 +109,15 @@ function claudeProcessTree() {
 
 /** Opens a terminal window that runs `command` with the folder of an account. */
 async function openTerminal(command, configDir, provider) {
-  const variable = provider ? provider.env : 'CLAUDE_CONFIG_DIR';
-  // Claude Code keeps the settings of its default folder outside of it, unless the variable names that folder.
-  const folder = !provider && path.resolve(configDir) === path.join(os.homedir(), '.claude') ? undefined : configDir;
-  const child = process.platform === 'darwin'
-    ? openMacTerminal(command, folder, variable || 'CLAUDE_CONFIG_DIR')
-    : spawn('cmd.exe', ['/k', command], { env: loginEnv({ ...process.env, ...(variable ? { [variable]: folder } : {}) }),
-      cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide: false });
+  const { name, value } = folderVariable(provider, configDir);
+  let child;
+  if (process.platform === 'darwin') child = openMacTerminal(command, value, name);
+  else {
+    const tool = command.split(' ')[0];
+    const env = terminalEnv(tool, { ...process.env, [name]: value });
+    if (!env) throw new Error(`the command "${tool}" was not found on this computer. Install it, then try again.`);
+    child = spawn('cmd.exe', ['/k', command], { env, cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide: false });
+  }
   await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
   child.unref();
 }
@@ -579,15 +581,16 @@ async function handler(req, res) {
         return sendJson(res, 409, { error: 'A sign-in window was just opened for this account.' });
       }
       loginStartedAt.set(id, Date.now());
+      const cliProv = isCliProvider(account.provider) ? CLI_PROVIDERS[account.provider] : null;
       try {
-        const cliProv = isCliProvider(account.provider) ? CLI_PROVIDERS[account.provider] : null;
         if (cliProv && !cliProv.login) { loginStartedAt.delete(id); return sendJson(res, 400, { error: `${cliProv.label} has no sign-in window. Set its API key in the dashboard server's environment instead.` }); }
         await openTerminal(cliProv ? cliProv.login : 'claude auth login', configDir, cliProv);
         return sendJson(res, 200, { ok: true });
       } catch (error) {
         loginStartedAt.delete(id);
-        console.error('Could not start Claude sign-in:', error);
-        return sendJson(res, 500, { error: 'Could not start Claude sign-in: ' + error.message });
+        const message = `Could not start the ${cliProv ? cliProv.label : 'Claude'} sign-in: ${error.message}`;
+        console.error(message);
+        return sendJson(res, 500, { error: message });
       }
     }
 
@@ -672,8 +675,9 @@ async function handler(req, res) {
         return sendJson(res, 200, { ok: true });
       } catch (error) {
         openStartedAt.delete(key);
-        console.error('Could not open Claude:', error);
-        return sendJson(res, 500, { error: 'Could not open Claude: ' + error.message });
+        const message = `Could not open ${cliProv ? cliProv.label : 'Claude'}: ${error.message}`;
+        console.error(message);
+        return sendJson(res, 500, { error: message });
       }
     }
 
@@ -843,6 +847,7 @@ function isEntryPoint() {
 }
 
 if (isEntryPoint()) {
+  dropSessionVariables(process.env);
   start().then((server) => {
     const shutdown = () => {
       flushHistory();

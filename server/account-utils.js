@@ -100,17 +100,34 @@ export function credentialsExpired(creds, now) {
 }
 
 /**
- * Environment for the spawned `claude auth login` window. The Claude Code installer puts claude.exe in
- * ~/.local/bin, which is often missing from the dashboard's PATH, so that folder is added first when it holds claude.exe.
+ * Started from inside a Claude Code session (Claude restarts the dashboard, say), this process gets the account, folder
+ * and server address of that session, and so would every window it opens. Removes them from `env`.
  */
-export function loginEnv(env, home = os.homedir(), exists = fs.existsSync) {
-  const out = { ...env };
-  const key = Object.keys(out).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
-  const localBin = path.join(home, '.local', 'bin');
-  const dirs = String(out[key] ?? '').split(path.delimiter).filter(Boolean);
-  const listed = dirs.some((d) => path.resolve(d).toLowerCase() === localBin.toLowerCase());
-  if (!listed && exists(path.join(localBin, 'claude.exe'))) out[key] = [localBin, ...dirs].join(path.delimiter);
-  return out;
+export function dropSessionVariables(env) {
+  if (!env.CLAUDECODE) return;
+  for (const name of Object.keys(env)) if (/^(CLAUDE|ANTHROPIC_)/i.test(name)) delete env[name];
+}
+
+/** Where installers on Windows put a tool, often without adding the folder to PATH. Newest version first. */
+function installFolders(tool, env, home) {
+  if (tool !== 'codex') return [path.join(home, tool === 'claude' ? '.local' : `.${tool}`, 'bin')];
+  // The Codex app brings the command line tool along, in one folder per version.
+  const bin = path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'OpenAI', 'Codex', 'bin');
+  const changed = (dir) => fs.statSync(path.join(dir, 'codex.exe'), { throwIfNoEntry: false })?.mtimeMs || 0;
+  try { return fs.readdirSync(bin).map((name) => path.join(bin, name)).sort((a, b) => changed(b) - changed(a)); } catch { return []; }
+}
+
+/**
+ * Environment for a terminal window on Windows that starts `tool` (claude, codex, grok, opencode): `env`, with the folder
+ * of the tool in front of PATH when it is missing there. Null when the tool is not installed.
+ */
+export function terminalEnv(tool, env, home = os.homedir()) {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
+  const dirs = String(env[key] ?? '').split(path.delimiter).filter(Boolean);
+  const holds = (dir, types) => types.some((type) => fs.existsSync(path.join(dir, tool + type)));
+  if (dirs.some((dir) => holds(dir, ['.exe', '.cmd', '.bat']))) return { ...env };
+  const folder = installFolders(tool, env, home).find((dir) => holds(dir, ['.exe']));
+  return folder ? { ...env, [key]: [folder, ...dirs].join(path.delimiter) } : null;
 }
 
 /**

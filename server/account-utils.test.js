@@ -3,24 +3,40 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints, sessionFileFresh, credentialsExpired, loginEnv } from './account-utils.js';
+import { normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints, sessionFileFresh, credentialsExpired, dropSessionVariables, terminalEnv } from './account-utils.js';
 
-test('loginEnv puts ~/.local/bin first when claude.exe is there and not on PATH', () => {
-  const home = path.join('C:', 'Users', 'me');
-  const localBin = path.join(home, '.local', 'bin');
-  const env = { Path: path.join('C:', 'Windows') + path.delimiter + path.join('C:', 'tools') };
-  const out = loginEnv(env, home, (p) => p === path.join(localBin, 'claude.exe'));
-  assert.equal(out.Path, [localBin, env.Path].join(path.delimiter));
-  assert.equal(out.PATH, undefined);
+test('terminalEnv finds a tool where its installer puts it when PATH lacks that folder', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'terminal-env-'));
+  const put = (...names) => { const file = path.join(home, ...names); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, ''); return path.dirname(file); };
+  const join = (...dirs) => dirs.join(path.delimiter);
+  try {
+    const LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+    const other = path.join(home, 'tools');
+    assert.equal(terminalEnv('claude', { Path: other }, home), null); // not installed at all
+    const localBin = put('.local', 'bin', 'claude.exe');
+    const env = { Path: other };
+    assert.deepEqual(terminalEnv('claude', env, home), { Path: join(localBin, other) }); // keeps the name the variable has
+    assert.deepEqual(env, { Path: other });
+    assert.deepEqual(terminalEnv('claude', { PATH: join(other, localBin) }, home), { PATH: join(other, localBin) });
+
+    // The Codex app brings the command line tool along, in one folder per version.
+    assert.equal(terminalEnv('codex', { Path: other, LOCALAPPDATA }, home), null);
+    const [older, newer] = ['aaa', 'bbb'].map((version) => put('AppData', 'Local', 'OpenAI', 'Codex', 'bin', version, 'codex.exe'));
+    put('AppData', 'Local', 'OpenAI', 'Codex', 'bin', 'ccc', 'rg.exe');
+    fs.utimesSync(path.join(older, 'codex.exe'), 1000, 1000);
+    assert.equal(terminalEnv('codex', { Path: other, LOCALAPPDATA }, home)?.Path, join(newer, other));
+    put('tools', 'codex.cmd'); // installed with npm: that one is used
+    assert.equal(terminalEnv('codex', { Path: other, LOCALAPPDATA }, home)?.Path, other);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
-test('loginEnv leaves PATH alone when claude is already listed or missing', () => {
-  const home = path.join('C:', 'Users', 'me');
-  const localBin = path.join(home, '.local', 'bin');
-  const listed = { PATH: localBin + path.delimiter + 'x' };
-  assert.equal(loginEnv(listed, home, () => true).PATH, listed.PATH);
-  const bare = { PATH: 'x' };
-  assert.equal(loginEnv(bare, home, () => false).PATH, 'x');
+test('variables of the Claude session that started the dashboard are not handed on', () => {
+  const session = { CLAUDECODE: '1', CLAUDE_CONFIG_DIR: 'x', CLAUDE_CODE_SESSION_ID: 'x', ANTHROPIC_BASE_URL: 'x', Path: 'p', PORT: '1' };
+  dropSessionVariables(session);
+  assert.deepEqual(session, { Path: 'p', PORT: '1' });
+  const own = { CLAUDE_CODE_GIT_BASH_PATH: 'x', ANTHROPIC_BASE_URL: 'x' }; // set by the person for every program
+  dropSessionVariables(own);
+  assert.deepEqual(own, { CLAUDE_CODE_GIT_BASH_PATH: 'x', ANTHROPIC_BASE_URL: 'x' });
 });
 
 test('normalizeAccounts drops malformed and duplicate entries', () => {
