@@ -37,7 +37,7 @@ import { fetchCodexStatus } from './codex.js';
 import { fetchGrokStatus } from './grok.js';
 import { fetchCursorStatus } from './cursor.js';
 import { fetchOpenCodeStatus } from './opencode-go.js';
-import { CLI_PROVIDERS, folderVariable, isCliProvider, isClaudeAccount } from './cli-providers.js';
+import { CLI_PROVIDERS, accountVariables, isCliProvider, isClaudeAccount } from './cli-providers.js';
 import { createCodexSessionReader } from './codex-sessions.js';
 import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, streamFile, writeFileAtomic,
   parseAllowedHosts, hostAllowed, fromThisComputer, guardMutation, SECURITY_HEADERS } from './http-utils.js';
@@ -107,14 +107,14 @@ function claudeProcessTree() {
   return claudeProcesses.pending;
 }
 
-/** Opens a terminal window that runs `command` with the folder of an account. */
+/** Opens a terminal window that runs `command` with the folder and the login of an account. */
 async function openTerminal(command, configDir, provider) {
-  const { name, value } = folderVariable(provider, configDir);
+  const variables = accountVariables(provider, configDir);
   let child;
-  if (process.platform === 'darwin') child = openMacTerminal(command, value, name);
+  if (process.platform === 'darwin') child = openMacTerminal(command, variables);
   else {
     const tool = command.split(' ')[0];
-    const env = terminalEnv(tool, { ...process.env, [name]: value });
+    const env = terminalEnv(tool, { ...process.env, ...variables });
     if (!env) throw new Error(`the command "${tool}" was not found on this computer. Install it, then try again.`);
     child = spawn('cmd.exe', ['/k', command], { env, cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide: false });
   }

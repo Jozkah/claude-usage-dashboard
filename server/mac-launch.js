@@ -12,18 +12,19 @@ export function macDesktopDataDir(profile, home = os.homedir()) {
     : path.posix.join(support, 'ClaudeProfiles', profile.name);
 }
 
-/** `configDir` undefined: the tool uses its default folder. */
-export function macTerminalScript(command, configDir, envName = 'CLAUDE_CONFIG_DIR') {
-  if (!/^[A-Z_][A-Z0-9_]*$/.test(envName)) throw new Error('Invalid environment variable name.');
+/** @param {string} command @param {Record<string, string | undefined>} variables undefined ones get unset */
+export function macTerminalScript(command, variables) {
+  if (!Object.keys(variables).every((name) => /^[A-Z_][A-Z0-9_]*$/.test(name))) throw new Error('Invalid environment variable name.');
   if (!/^[a-z][a-z0-9-]*(?: (?:auth )?[a-z][a-z0-9-]*)*$/i.test(command)) {
     throw new Error('Invalid CLI command.');
   }
-  return `#!/bin/sh\nrm -f "$0"\ncd "$HOME"\nexport PATH="$HOME/.local/bin:$PATH"\n${configDir === undefined ? `unset ${envName}` : `export ${envName}=${shellQuote(configDir)}`}\nexec ${command}\n`;
+  const lines = Object.entries(variables).map(([name, value]) => value === undefined ? `unset ${name}` : `export ${name}=${shellQuote(value)}`);
+  return `#!/bin/sh\nrm -f "$0"\ncd "$HOME"\nexport PATH="$HOME/.local/bin:$PATH"\n${lines.join('\n')}\nexec ${command}\n`;
 }
 
-export function openMacTerminal(command, configDir, envName = 'CLAUDE_CONFIG_DIR') {
+export function openMacTerminal(command, variables) {
   const file = path.join(os.tmpdir(), `claude-dashboard-${crypto.randomUUID()}.command`);
-  fs.writeFileSync(file, macTerminalScript(command, configDir, envName), { mode: 0o700, flag: 'wx' });
+  fs.writeFileSync(file, macTerminalScript(command, variables), { mode: 0o700, flag: 'wx' });
   const child = spawn('open', ['-a', 'Terminal', file], { detached: true, stdio: 'ignore' });
   child.once('error', () => { try { fs.rmSync(file, { force: true }); } catch { /* best effort */ } });
   return child;
