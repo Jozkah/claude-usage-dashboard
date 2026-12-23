@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { expandHome, normalizeAccounts } from './account-utils.js';
+import { expandHome, normalizeAccounts, uniqueIds } from './account-utils.js';
 
 const safeParts = (folder) => {
   if (typeof folder !== 'string' || !folder || folder.startsWith('/') || /^[a-z]:/i.test(folder)) {
@@ -38,7 +38,12 @@ export function importAccountManifest(manifest, home, existing = [], pathModule 
   if (normalized.dropped.length || normalized.accounts.length !== incoming.length) {
     throw new Error('Account manifest contains invalid or duplicate accounts.');
   }
-  const seen = new Set(existing.map((account) => account.id));
-  const added = normalized.accounts.filter((account) => !seen.has(account.id));
-  return { accounts: [...existing, ...added], added };
+  // The folder makes an account; ids are only names that a second computer may have given to another folder.
+  const folder = (account) => {
+    const resolved = pathModule.resolve(expandHome(account.configDir, home));
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const known = new Set(existing.map(folder));
+  const added = normalized.accounts.filter((account) => !known.has(folder(account)));
+  return { accounts: uniqueIds([...existing, ...added]), added, skipped: normalized.accounts.length - added.length };
 }

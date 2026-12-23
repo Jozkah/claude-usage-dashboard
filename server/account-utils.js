@@ -13,6 +13,14 @@ export function expandHome(p, home = os.homedir()) {
   return p;
 }
 
+/** The accounts of a computer whose list was never saved: Personal, and Work when its folder exists. */
+export function localAccounts(home = os.homedir()) {
+  const list = [{ id: 'personal', name: 'Personal', configDir: path.join(home, '.claude') }];
+  const work = path.join(home, '.claude-work');
+  if (fs.existsSync(work)) list.push({ id: 'work', name: 'Work', configDir: work });
+  return list;
+}
+
 /** Keep only well-formed entries, drop duplicate ids. `dropped` lists what was removed. */
 export function normalizeAccounts(list) {
   const accounts = [];

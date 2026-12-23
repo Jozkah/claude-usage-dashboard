@@ -41,7 +41,7 @@ import { CLI_PROVIDERS, folderVariable, isCliProvider, isClaudeAccount } from '.
 import { createCodexSessionReader } from './codex-sessions.js';
 import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, streamFile, writeFileAtomic,
   parseAllowedHosts, hostAllowed, fromThisComputer, guardMutation, SECURITY_HEADERS } from './http-utils.js';
-import { slug, expandHome, normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints,
+import { slug, expandHome, localAccounts, normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints,
   desktopProfileFor, dropSessionVariables, terminalEnv } from './account-utils.js';
 import { createSessionReader } from './sessions.js';
 import { routeDesktopSessions } from './session-owner.js';
@@ -181,11 +181,7 @@ function defaultAccounts() {
       .map((d) => ({ id: slug(d.name), name: cap(d.name), configDir: path.join(ACCOUNTS_DIR, d.name) }));
     if (list.length) return uniqueIds(list);
   }
-  const home = os.homedir();
-  const list = [{ id: 'personal', name: 'Personal', configDir: path.join(home, '.claude') }];
-  const work = path.join(home, '.claude-work');
-  if (fs.existsSync(work)) list.push({ id: 'work', name: 'Work', configDir: work });
-  return list;
+  return localAccounts();
 }
 
 let mockAccounts = [
