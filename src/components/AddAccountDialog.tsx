@@ -41,7 +41,7 @@ export const AddAccountDialog = memo(function AddAccountDialog({ open, onClose, 
     setBusy(true);
     setError('');
     let err: string | null;
-    try { err = await addAccount(name, dir, service === 'claude' ? undefined : service, create); }
+    try { err = await addAccount(name, dir, service === 'claude' ? undefined : service, create && service !== 'opencode'); }
     catch (ex) { err = ex instanceof Error ? ex.message : 'Could not add the account.'; }
     finally { setBusy(false); }
     if (!openRef.current) return; // dialog was closed while the request ran

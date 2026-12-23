@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import type { Point, RangeKey, TokenReport, UsageResponse } from './types';
 
 const TIMEOUT_MS = 30_000;
+/** For actions that copy files or go through every account. */
+const LONG_MS = 120_000;
 
 /** True for a request we cancelled ourselves (superseded poll, unmount, stale history). */
 export const isAbort = (e: unknown) => e instanceof DOMException && e.name === 'AbortError';
@@ -98,7 +100,7 @@ interface AccountSyncResult { accounts: { name?: string; id: string; chats: stri
 
 /** Links chats and merges skills, commands, agents and plugins across every account (additive, nothing is overwritten). */
 export async function syncAllAccounts(): Promise<string> {
-  const r = await postJson<AccountSyncResult>('/api/accounts/sync-all', 'Could not sync the accounts.');
+  const r = await postJson<AccountSyncResult>('/api/accounts/sync-all', 'Could not sync the accounts.', undefined, LONG_MS);
   const copied = r.accounts.reduce((t, a) => t + a.setup.skills + a.setup.commands + a.setup.agents + a.setup.plugins, 0);
   const problems = r.accounts.flatMap((a) => a.errors.map((e) => `${a.name ?? a.id}: ${e}`));
   const base = `All accounts synced: chats ${r.accounts.every((a) => a.chats !== 'kept separate') ? 'are shared' : 'partly shared'}, ${copied} skill/command/agent/plugin item${copied === 1 ? '' : 's'} copied.`;
@@ -114,7 +116,7 @@ interface DesktopSyncResult { copied: Record<string, number>; updated: Record<st
 
 /** Brings chats, names and groups of every Claude Desktop account up to date now, instead of within the next seconds. */
 export async function syncDesktopChats(): Promise<string> {
-  const r = await postJson<DesktopSyncResult>('/api/chats/sync-desktop', 'Could not sync Claude Desktop.', undefined, 120_000);
+  const r = await postJson<DesktopSyncResult>('/api/chats/sync-desktop', 'Could not sync Claude Desktop.', undefined, LONG_MS);
   const total = (counts: Record<string, number>) => Object.values(counts).reduce((t, n) => t + n, 0);
   const copied = total(r.copied);
   const updated = total(r.updated);
@@ -133,14 +135,17 @@ export async function restartDesktop(id: string, name: string): Promise<string> 
 
 export async function syncCodeSetup(sourceId?: string, targetId?: string, targetName = 'the target account'): Promise<string> {
   const body = sourceId && targetId ? { sourceId, targetId } : undefined;
-  const result = await postJson<{ plugins?: number }>('/api/code-setup/sync', 'Could not sync local Claude Code setup.', body);
+  const result = await postJson<{ plugins?: number }>('/api/code-setup/sync', 'Could not sync local Claude Code setup.', body, LONG_MS);
   return `Copied ${result.plugins ?? 0} local plugins plus missing skills to ${targetName}. Restart Claude Code or Desktop to reload them.`;
 }
 
 const STALL_MS = 8_000;
 
-/** Polls the API every 15 s while the tab is visible; `refresh(true)` forces a fresh reading. */
-export function useUsage() {
+/**
+ * Polls the API every 15 s while the tab is visible; `refresh(true)` forces a fresh reading.
+ * With `background` it goes on once a minute while the tab is hidden, which is when notifications are needed.
+ */
+export function useUsage(background = false) {
   const [data, setData] = useState<UsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -149,6 +154,8 @@ export function useUsage() {
   const busy = useRef(false);
   const inflight = useRef<{ ctl: AbortController; force: boolean } | null>(null);
   const pendingForce = useRef(false);
+  const inBackground = useRef(background);
+  inBackground.current = background;
 
   const refresh = useCallback(async (force = false) => {
     if (busy.current) {
@@ -197,8 +204,13 @@ export function useUsage() {
   }, [refresh]);
 
   useEffect(() => {
-    void refresh(false);
-    const poll = () => { if (!document.hidden) void refresh(false); };
+    let asked = 0;
+    const poll = () => {
+      if (document.hidden && !(inBackground.current && Date.now() - asked >= 55_000)) return;
+      asked = Date.now();
+      void refresh(false);
+    };
+    poll();
     const id = setInterval(poll, 15_000); // usage is cached server-side; this keeps open chats live
     document.addEventListener('visibilitychange', poll);
     window.addEventListener('focus', poll);

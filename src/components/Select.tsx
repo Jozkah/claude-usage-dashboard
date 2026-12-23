@@ -26,6 +26,10 @@ export function Select({ value, options, onChange, label, className = '' }: Prop
     return () => document.removeEventListener('mousedown', onDown);
   }, [open]);
 
+  useEffect(() => {
+    if (open) document.getElementById(`${listId}-${active}`)?.scrollIntoView({ block: 'nearest' });
+  }, [open, active, listId]);
+
   const openMenu = () => {
     setActive(Math.max(0, options.findIndex((o) => o.value === value)));
     setOpen(true);
@@ -37,7 +41,7 @@ export function Select({ value, options, onChange, label, className = '' }: Prop
       if (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openMenu(); }
       return;
     }
-    if (e.key === 'Escape') { e.preventDefault(); setOpen(false); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setOpen(false); } // a dialog around it stays open
     else if (e.key === 'ArrowDown') { e.preventDefault(); setActive((i) => Math.min(options.length - 1, i + 1)); }
     else if (e.key === 'ArrowUp') { e.preventDefault(); setActive((i) => Math.max(0, i - 1)); }
     else if (e.key === 'Home') { e.preventDefault(); setActive(0); }

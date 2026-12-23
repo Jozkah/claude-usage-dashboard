@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, Loader2 } from 'lucide-react';
 import { fetchTokens } from '../lib/api';
-import { modelName } from '../lib/format';
+import { fmtShare as pct, modelName } from '../lib/format';
 import type { DayUsage, ModelPrice, NamedShare, TokenReport } from '../lib/types';
 import { FrameCard } from './FrameCard';
 import { Select } from './Select';
@@ -45,7 +45,6 @@ const addDays = (iso: string, n: number) => {
 };
 
 const RANGES = [7, 30, 90, 'all'] as const;
-const pct = (n: number, d: number) => (d > 0 ? `${((n / d) * 100).toFixed(n / d >= 0.999 || n / d < 0.1 ? 1 : 0)}%` : '–');
 
 /** One colour per model, assigned by all-time usage so a model keeps its colour when the range changes. */
 const MODEL_COLORS = ['#4f7cff', '#3fb68b', '#8b6cf0', '#e0a030', '#e0587f', '#38b2d6', '#d6743a'];
@@ -106,8 +105,11 @@ function Tile({ label, value, tone, hint }: { label: string; value: string; tone
   );
 }
 
-/** Request outcomes and token mix for the chosen range. Success = answered requests; failed = API errors; canceled = user interrupts. */
-function RequestStats({ stats: s }: { stats: Stats }) {
+/**
+ * Request outcomes and token mix for the chosen range. Success = answered requests; failed = API errors; canceled = user
+ * interrupts. The logs name no model for the last two, so `outcomes` is false when only one model is shown.
+ */
+function RequestStats({ stats: s, outcomes }: { stats: Stats; outcomes: boolean }) {
   const requests = s.success + s.failed + s.canceled;
   const prompt = s.input + s.cacheRead + s.cacheWrite;
   const mix = [
@@ -120,11 +122,15 @@ function RequestStats({ stats: s }: { stats: Stats }) {
   return (
     <div className="mt-6 grid gap-4">
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-        <Tile label="Requests" value={tok(requests)} />
-        <Tile label="Success" value={tok(s.success)} tone="text-good" />
-        <Tile label="Failed" value={tok(s.failed)} tone={s.failed ? 'text-bad' : ''} hint="API errors such as overloaded or rate limited" />
-        <Tile label="Canceled" value={tok(s.canceled)} hint="Requests you interrupted" />
-        <Tile label="Success rate" value={pct(s.success, requests)} tone="text-good" />
+        <Tile label={outcomes ? 'Requests' : 'Answered requests'} value={tok(requests)} />
+        {outcomes && (
+          <>
+            <Tile label="Success" value={tok(s.success)} tone="text-good" />
+            <Tile label="Failed" value={tok(s.failed)} tone={s.failed ? 'text-bad' : ''} hint="API errors such as overloaded or rate limited" />
+            <Tile label="Canceled" value={tok(s.canceled)} hint="Requests you interrupted" />
+            <Tile label="Success rate" value={pct(s.success, requests)} tone="text-good" />
+          </>
+        )}
         <Tile label="Cache hit rate" value={pct(s.cacheRead, prompt)} tone="text-warn" hint="Cache reads as a share of all prompt tokens" />
         {s.reasoning > 0 && <Tile label="Reasoning" value={tok(s.reasoning)} hint="Thinking tokens, reported by Codex and OpenCode (already part of output)" />}
       </div>
@@ -406,7 +412,7 @@ export const DailyUsage = memo(function DailyUsage({ delay = 0 }: { delay?: numb
             <div
               role="group"
               aria-label={`Daily ${metric === 'tokens' ? 'tokens' : 'estimated cost'}, ${range === 'all' ? 'all time' : `last ${range} days`}`}
-              className="mt-3 flex h-36 items-end gap-[2px]"
+              className={`mt-3 flex h-36 items-end ${view.list.length > 120 ? '' : 'gap-[2px]'}`}
               onPointerLeave={() => setHover(null)}
             >
               {view.list.map((x, i) => {
@@ -441,7 +447,7 @@ export const DailyUsage = memo(function DailyUsage({ delay = 0 }: { delay?: numb
               <span>{view.list[view.list.length - 1]?.date.slice(5)}</span>
             </div>
 
-            <RequestStats stats={view.stats} />
+            <RequestStats stats={view.stats} outcomes={model === 'all'} />
 
             <div className={`mt-6 grid gap-6 sm:grid-cols-2 ${view.clientShares.length > 1 ? 'lg:grid-cols-3' : ''}`}>
               {view.clientShares.length > 1 && (

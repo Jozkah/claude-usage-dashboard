@@ -5,7 +5,7 @@ import { useTheme } from './lib/theme';
 import { useAlerts, useNotifyPref } from './lib/alerts';
 import { useEffectsPref } from './lib/effects';
 import type { Account, RangeKey } from './lib/types';
-import { headroom } from './lib/format';
+import { bestAccount } from './lib/format';
 import { Header } from './components/Header';
 import { TrendCard } from './components/TrendCard';
 import { ResetTimeline } from './components/ResetTimeline';
@@ -22,13 +22,14 @@ import { Ago } from './components/Countdown';
 import { SyncSetupDialog } from './components/SyncSetupDialog';
 import { AddAccountDialog } from './components/AddAccountDialog';
 import { Modal } from './components/Modal';
+import { PRODUCT, providerOf } from './components/ProviderIcon';
 
 export default function App() {
-  const { data, loading, error, stalled, lastLoad, refresh, restart } = useUsage();
+  const notify = useNotifyPref();
+  const { data, loading, error, stalled, lastLoad, refresh, restart } = useUsage(notify.enabled);
   // coarse clock for sorting and reset detection; per-second countdown text lives in <Countdown> leaves
   const now = useNow(30_000);
   const { dark, toggle } = useTheme();
-  const notify = useNotifyPref();
   const effects = useEffectsPref();
 
   const [selected, setSelected] = useState('all');
@@ -43,10 +44,11 @@ export default function App() {
   const [restarting, setRestarting] = useState<string | null>(null);
   const [contextAccount, setContextAccount] = useState<{ account: Account; x: number; y: number } | null>(null);
   const [setup, setSetup] = useState<{ open: boolean; sourceId: string; targetId: string }>({ open: false, sourceId: '', targetId: '' });
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; failed: boolean } | null>(null);
 
   useScrollRestore(!!data);
   const accounts = useMemo(() => data?.accounts ?? [], [data]);
+  const claude = useMemo(() => accounts.filter((a) => !a.provider), [accounts]);
   const visible = selected === 'all' ? accounts : accounts.filter((a) => a.id === selected);
   // history only changes when a new reading is recorded, not on every poll
   const tick = useMemo(() => accounts.reduce((m, a) => Math.max(m, a.fetchedAt || 0), 0), [accounts]);
@@ -60,9 +62,9 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', sync);
   }, []);
 
-  // status banner: auto-dismiss after a while
+  // status banner: auto-dismiss after a while, except for failures
   useEffect(() => {
-    if (!notice) return;
+    if (!notice || notice.failed) return;
     const id = setTimeout(() => setNotice(null), 12_000);
     return () => clearTimeout(id);
   }, [notice]);
@@ -81,8 +83,8 @@ export default function App() {
 
   const runAction = async (fn: () => Promise<string>, fallback: string) => {
     setContextAccount(null);
-    try { setNotice(await fn()); }
-    catch (err) { setNotice(err instanceof Error ? err.message : fallback); }
+    try { setNotice({ text: await fn(), failed: false }); }
+    catch (err) { setNotice({ text: err instanceof Error ? err.message : fallback, failed: true }); }
   };
 
   const menuActions = (target: Account): MenuAction[] => {
@@ -92,18 +94,17 @@ export default function App() {
       account.push({
         group: 'Account', icon: <LogIn />, label: needsLogin ? 'Sign in for usage' : 'Sign in again',
         hint: target.provider ? 'Opens the service\u2019s own sign-in in a terminal window.' : 'Opens Claude Code\u2019s sign-in. Usage refreshes by itself afterwards.',
-        run: () => void runAction(async () => { await signInForUsage(target); return `Sign-in opened for ${target.name}.`; }, 'Could not start sign-in.'),
+        run: () => void runAction(() => signInForUsage(target), 'Could not start sign-in.'),
       });
     }
     account.push({ group: 'Account', icon: <Trash2 />, label: 'Remove from dashboard', hint: 'Its login and files are not touched.', danger: true, run: () => { setContextAccount(null); setToRemove(target); } });
 
     if (target.provider) {
-      const product = target.provider === 'grok' ? 'Grok' : target.provider === 'cursor' ? 'Cursor' : target.provider === 'opencode' ? 'OpenCode' : 'Codex';
+      const product = PRODUCT[target.provider];
       const open: MenuAction[] = target.provider === 'cursor' ? [] : [{ group: 'Open', icon: <Terminal />, label: `Open ${product} as ${target.name}`, run: () => void runAction(() => openClaude(target.id, 'code', target.name, product), `Could not open ${product}.`) }];
       return [...open, ...account];
     }
 
-    const claude = accounts.filter((a) => !a.provider);
     const out: MenuAction[] = [
       { group: 'Open', icon: <Terminal />, label: 'Open Claude Code', hint: `In a new terminal as ${target.name}.`, run: () => void runAction(() => openClaude(target.id, 'code', target.name), 'Could not open Claude Code.') },
       { group: 'Open', icon: <Monitor />, label: 'Open Claude Desktop', hint: 'Its Desktop login is separate: log out in Desktop once, then sign in to this account.', run: () => void runAction(() => openClaude(target.id, 'desktop', target.name), 'Could not open Claude Desktop.') },
@@ -132,10 +133,11 @@ export default function App() {
     return [...out, ...account];
   };
 
-  const signInForUsage = useCallback(async (account: Account) => {
+  const signInForUsage = async (account: Account) => {
     await startAccountLogin(account.id);
-    setNotice(`Claude Code sign-in opened for ${account.name}. Finish sign-in there; usage will refresh automatically.`);
-  }, []);
+    return `${PRODUCT[providerOf(account)]} sign-in opened for ${account.name}. Finish it there; usage then refreshes by itself.`;
+  };
+  const signInFromCard = async (account: Account) => setNotice({ text: await signInForUsage(account), failed: false });
 
   // fall back to the overview if the selected account disappears
   useEffect(() => {
@@ -205,15 +207,15 @@ export default function App() {
     void refresh(true);
   };
 
-  const ok = accounts.filter((a) => a.status === 'ok' && a.windows?.length);
-  const best = ok.length > 1 ? [...ok].sort((a, b) => headroom(b) - headroom(a))[0] : undefined;
+  const best = bestAccount(accounts);
   const headline = best ? `Most room: ${best.name}` : 'Usage limits';
-  const hint = `${accounts.length || 'Your'} account${accounts.length === 1 ? '' : 's'} across Claude Code and Codex. Bars show what is left; the tick is even pacing.`;
+  const services = new Intl.ListFormat('en-GB').format(new Set(accounts.map((a) => PRODUCT[providerOf(a)])));
+  const hint = `${accounts.length ? `${accounts.length} account${accounts.length === 1 ? '' : 's'} of ${services}. ` : ''}The limits show what is left, the bars of an account what was used. The tick is even pacing.`;
   const pick = (id: string) => { select(id); document.getElementById('accounts')?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' }); };
 
   return (
-    <div className="relative min-h-full overflow-x-hidden">
-      <Header dark={dark} loading={loading} onToggleTheme={toggle} onRefresh={() => void refresh(true)} notify={notify} effects={effects} />
+    <div className="relative min-h-full overflow-x-clip">
+      <Header ready={!!data} dark={dark} loading={loading} onToggleTheme={toggle} onRefresh={() => void refresh(true)} notify={notify} effects={effects} />
 
       <main className="relative z-10 mx-auto w-full max-w-[1040px] px-4 pt-8 pb-24 sm:px-5">
         <header className="animate-rise">
@@ -240,13 +242,6 @@ export default function App() {
                 The dashboard server is slow to answer.{data && lastLoad ? <> Showing the last reading from <Ago since={lastLoad} />.</> : ' Still waiting for the first reading.'}
               </span>
               <button onClick={restart} className="rounded-lg border border-line bg-card px-3 py-1.5 text-xs font-semibold transition-transform active:scale-[0.96]">Cancel and retry</button>
-            </div>
-          )}
-
-          {notice && (
-            <div role="status" className="flex items-start gap-3 rounded-xl border border-line bg-card px-4 py-3 text-sm">
-              <span className="min-w-0 flex-1">{notice}</span>
-              <button onClick={() => setNotice(null)} aria-label="Dismiss message" className="rounded-md p-0.5 text-muted-fg transition-colors hover:bg-frame hover:text-fg"><X className="size-4" /></button>
             </div>
           )}
 
@@ -305,7 +300,7 @@ export default function App() {
                     {visible.map((a) => (
                       <ErrorBoundary key={a.id} label={a.name}>
                         <AccountRow
-                          account={a} now={now} best={!!best && best.id === a.id && selected === 'all'} onRemove={setToRemove} onLogin={signInForUsage}
+                          account={a} now={now} best={!!best && best.id === a.id && selected === 'all'} onRemove={setToRemove} onLogin={signInFromCard}
                           onRestart={setToRestart} restarting={restarting === a.id}
                           onContextMenu={(e) => openAccountMenu(a, e)} onMenu={(el) => openMenuFromButton(a, el)} onLongPress={(x, y) => openMenuAt(a, x, y)}
                         />
@@ -359,7 +354,17 @@ export default function App() {
         />
       )}
 
-      <SyncSetupDialog open={setup.open} accounts={accounts} defaultSourceId={setup.sourceId} defaultTargetId={setup.targetId} onClose={closeSetup} onRun={runSetup} />
+      {/* in view wherever the page is scrolled to: actions start from cards far below the top */}
+      <div aria-live={notice?.failed ? 'assertive' : 'polite'} className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center p-4">
+        {notice && (
+          <div className={`animate-rise pointer-events-auto flex w-full max-w-[600px] items-start gap-3 rounded-xl border bg-card px-4 py-3 text-sm shadow-2xl ${notice.failed ? 'border-bad/50' : 'border-line'}`}>
+            <span className="min-w-0 flex-1 break-words">{notice.text}</span>
+            <button onClick={() => setNotice(null)} aria-label="Dismiss message" className="rounded-md p-0.5 text-muted-fg transition-colors hover:bg-frame hover:text-fg"><X className="size-4" /></button>
+          </div>
+        )}
+      </div>
+
+      <SyncSetupDialog open={setup.open} accounts={claude} defaultSourceId={setup.sourceId} defaultTargetId={setup.targetId} onClose={closeSetup} onRun={runSetup} />
 
       <Modal open={!!toRestart} onClose={closeRestart} title={`Restart Claude Desktop for ${toRestart?.name ?? ''}?`}>
         <p className="text-sm text-muted-fg">
@@ -373,7 +378,7 @@ export default function App() {
 
       <Modal open={!!toRemove} onClose={closeRemove} title="Remove account?">
         <p className="text-sm text-muted-fg">
-          “{toRemove?.name}” will disappear from this dashboard and its saved history stops growing. Its login and files are not touched.
+          “{toRemove?.name}” and its recorded usage history are removed from this dashboard. Its login and files are not touched.
         </p>
         {removeError && <p role="alert" className="mt-3 text-[13px] text-bad">{removeError}</p>}
         <div className="mt-5 flex justify-end gap-2">
