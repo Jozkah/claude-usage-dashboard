@@ -64,3 +64,20 @@ test('OpenCode: reasoning counts as output, and every request keeps the rate for
     assert.equal(c.cost.toFixed(7), ((100000 * 0.1 + 100 * 0.5 + 100001 * 0.5) / 1e6).toFixed(7));
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
+
+test('a round in which nothing was used writes nothing', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'other-usage-'));
+  try {
+    const file = path.join(dir, 'state.json');
+    const s = createOtherUsageStore();
+    s.load(file);
+    const day = path.join(dir, 'sessions', '2026', '11', '02');
+    fs.mkdirSync(day, { recursive: true });
+    fs.writeFileSync(path.join(day, 'rollout-2026-11-02T01-00-00-x.jsonl'), '{}\n');
+    await s.scanOnce({ codexHomes: [dir], openCodeDb: '' });
+    assert.ok(fs.existsSync(file));
+    fs.rmSync(file);
+    await s.scanOnce({ codexHomes: [dir], openCodeDb: '' });
+    assert.equal(fs.existsSync(file), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

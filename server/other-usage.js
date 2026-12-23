@@ -73,7 +73,7 @@ export function createOtherUsageStore({ now = Date.now, chunkSize = 4 * 1024 * 1
     dirty = false;
     const tmp = `${stateFile}.tmp`;
     try {
-      await fs.promises.writeFile(tmp, JSON.stringify(state));
+      await fs.promises.writeFile(tmp, JSON.stringify(state), { flush: true }); // a power cut must not leave a file full of zeros
       await fs.promises.rename(tmp, stateFile);
     } catch { dirty = true; }
   }
@@ -195,7 +195,6 @@ export function createOtherUsageStore({ now = Date.now, chunkSize = 4 * 1024 * 1
       await scanOpenCode(openCodeDb);
       progress.ready = true;
       progress.updatedAt = now();
-      dirty = true;
       await save();
     } finally { progress.scanning = false; running = false; }
   }

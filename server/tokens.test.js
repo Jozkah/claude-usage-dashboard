@@ -134,7 +134,7 @@ test('shrunk or rewritten file is re-read without double counting', async () => 
   } finally { t.done(); }
 });
 
-test('deleted logs are forgotten but their totals stay; state persists and version mismatch rescans', async () => {
+test('logs that are gone for a month are forgotten but their totals stay; state persists and version mismatch rescans', async () => {
   const t = tmp();
   try {
     const keep = path.join(t.dir, 'keep.jsonl');
@@ -142,10 +142,14 @@ test('deleted logs are forgotten but their totals stay; state persists and versi
     const stateFile = path.join(t.dir, 'state.json');
     fs.writeFileSync(keep, line('a') + '\n');
     fs.writeFileSync(gone, line('b') + '\n');
-    const s = createTokenStore();
+    let time = NOW;
+    const s = createTokenStore({ now: () => time });
     s.load(stateFile);
     await s.scanOnce(() => [t.dir]);
     fs.rmSync(gone);
+    await s.scanOnce(() => [t.dir]);
+    assert.deepEqual(Object.keys(s.state.files), [gone, keep]); // maybe only out of reach: a drive that is not plugged in
+    time += 31 * 864e5;
     await s.scanOnce(() => [t.dir]);
     assert.deepEqual(Object.keys(s.state.files), [keep]);
     assert.equal(s.getReport(7, NOW).days[0].input, 20);
@@ -258,4 +262,147 @@ test('counts requests, failed (API error) and canceled (user interrupt) per day;
   assert.deepEqual([day.requests, day.failed, day.canceled], [2, 1, 1]);
   assert.equal(s.getReport(Infinity, NOW).days.length, 2);
   assert.equal(s.getReport(7, NOW).days.length, 1);
+});
+
+/** A folder with a state file and a store that loads it. `write` creates logs, `total` is the input of every day together. */
+function saved() {
+  const t = tmp();
+  const logs = path.join(t.dir, 'logs');
+  fs.mkdirSync(logs);
+  const stateFile = path.join(t.dir, 'state.json');
+  return {
+    ...t, logs, stateFile,
+    write: (name, ...lines) => fs.writeFileSync(path.join(logs, name), lines.join('\n') + '\n'),
+    open(options) { const s = createTokenStore(options); s.load(stateFile); return { s, scan: () => s.scanOnce(() => [logs]), total: () => s.getReport(Infinity, NOW).days.reduce((n, d) => n + d.input, 0) }; },
+  };
+}
+
+test('a copied chat never counts twice, however much was counted since', () => {
+  const s = createTokenStore();
+  const original = { offset: 0, pending: null };
+  const copy = { offset: 0, pending: null };
+  s.state.files.original = original; s.state.files.copy = copy;
+  for (let i = 0; i < 100_100; i++) s.ingest(line(`m${i}`), original);
+  s.ingest(line('m0'), copy);
+  s.ingest(line('m1'), copy);
+  assert.equal(s.getReport(7, NOW).days[0].requests, 100_100);
+});
+
+test('what was counted is still known after a restart, also when the last save was cut off', async () => {
+  const t = saved();
+  try {
+    t.write('a.jsonl', line('a'), line('b'), line('c'));
+    const first = t.open();
+    await first.scan();
+    const state = fs.readFileSync(t.stateFile);
+    fs.appendFileSync(path.join(t.logs, 'a.jsonl'), line('d') + '\n' + line('e') + '\n');
+    await first.scan();
+    await first.s.save();
+    assert.equal(first.total(), 50);
+    fs.writeFileSync(t.stateFile, state); // the ids of the second save arrived, its state did not
+    const again = t.open();
+    assert.equal(again.total(), 30);
+    t.write('copy.jsonl', line('a'), line('b'), line('c'), line('f'));
+    await again.scan();
+    assert.equal(again.total(), 60); // d and e are read again and count
+  } finally { t.done(); }
+});
+
+test('the state of version 5 is counted again: copies go, days whose logs are deleted stay', async () => {
+  const t = saved();
+  try {
+    const on = (id, day) => line(id, { ts: `2026-11-${day}T12:00:00` });
+    t.write('a.jsonl', on('a', '03'), on('b', '03'), on('c', '03'), on('d', '04'));
+    t.write('fork.jsonl', on('a', '03'), on('b', '03'), on('c', '03'), on('e', '04'));
+    t.write('new.jsonl', on('f', '05'));
+    // What version 5 made of it: the copies counted (03), one of three logs of a day (04) and all logs of another (02) deleted since.
+    const key = JSON.stringify(['claude-opus-5-5', 'unknown', '', '', '', 0]);
+    const requests = (n) => ({ u: { [key]: [10 * n, 5 * n, 0, 0, 0, 0, n] }, e: [0, n] });
+    const pending = (day) => ({ key: 'AAAAAAAAAAAAAAAA', day, model: 'claude-opus-5-5', project: 'unknown', in: 10, out: 5, cr: 0, c5: 0, c1: 0, search: 0 });
+    const gone = path.join(t.logs, 'gone.jsonl');
+    fs.writeFileSync(t.stateFile, JSON.stringify({ v: 5, tz: 'Europe/Berlin', updatedAt: 1, seen: ['AAAAAAAAAAAAAAAA'],
+      files: { [gone]: { offset: 99, pending: pending('2026-11-02') } },
+      days: { '2026-11-02': requests(7), '2026-11-03': requests(6), '2026-11-04': requests(9) } }));
+    const byDay = (store) => store.s.getReport(Infinity, NOW).days.map((d) => [d.date.slice(-2), d.requests, d.canceled]).reverse();
+    const first = t.open();
+    assert.deepEqual(byDay(first), [['02', 8, 7], ['03', 6, 6], ['04', 9, 9]]); // until the logs are read
+    await first.scan();
+    const right = [['02', 8, 7], ['03', 3, 0], ['04', 11, 9], ['05', 1, 0]]; // 04: d and e are the last lines of their logs and come on top
+    assert.deepEqual(byDay(first), right);
+    fs.writeFileSync(gone, 'x'.repeat(98) + '\n'); // it was only out of reach
+    await first.scan();
+    assert.deepEqual(byDay(first), right);
+    await first.s.save();
+    assert.deepEqual(byDay(t.open()), right);
+    const state = JSON.parse(fs.readFileSync(t.stateFile, 'utf8'));
+    assert.deepEqual([state.v, state.former], [6, undefined]);
+  } finally { t.done(); }
+});
+
+test('a damaged state file falls back to the one saved before it, and is kept', async () => {
+  const t = saved();
+  try {
+    t.write('a.jsonl', line('a'));
+    const s = t.open();
+    await s.scan();
+    fs.appendFileSync(path.join(t.logs, 'a.jsonl'), line('b') + '\n');
+    await s.scan();
+    await s.s.save();
+    fs.rmSync(path.join(t.logs, 'a.jsonl')); // what is lost now cannot be read again
+    fs.writeFileSync(t.stateFile, Buffer.alloc(500)); // a power cut leaves zeros
+    const again = t.open();
+    assert.equal(again.total(), 10);
+    assert.equal(fs.readFileSync(`${t.stateFile}.damaged`).length, 500);
+  } finally { t.done(); }
+});
+
+test('a different time zone keeps the days that were counted', async () => {
+  const t = saved();
+  try {
+    t.write('a.jsonl', line('a'));
+    const s = t.open();
+    await s.scan();
+    fs.rmSync(path.join(t.logs, 'a.jsonl'));
+    fs.writeFileSync(t.stateFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(t.stateFile, 'utf8')), tz: 'Antarctica/Troll' }));
+    assert.equal(t.open().total(), 10);
+  } finally { t.done(); }
+});
+
+test('an idle round writes nothing, a busy one at most every ten minutes', async () => {
+  const t = saved();
+  try {
+    t.write('a.jsonl', line('a'));
+    let time = NOW;
+    const { scan, total } = t.open({ now: () => time });
+    await scan();
+    const first = fs.readFileSync(t.stateFile, 'utf8');
+    time += 20 * 60e3;
+    await scan();
+    assert.equal(fs.readFileSync(t.stateFile, 'utf8'), first);
+    fs.appendFileSync(path.join(t.logs, 'a.jsonl'), line('b') + '\n');
+    await scan(); // the last save is 20 minutes old
+    const second = fs.readFileSync(t.stateFile, 'utf8');
+    assert.notEqual(second, first);
+    fs.appendFileSync(path.join(t.logs, 'a.jsonl'), line('c') + '\n');
+    time += 60e3;
+    await scan();
+    assert.equal(fs.readFileSync(t.stateFile, 'utf8'), second);
+    assert.equal(total(), 30);
+  } finally { t.done(); }
+});
+
+test('only the marker itself is a canceled request, not a text that quotes it', () => {
+  const s = createTokenStore();
+  const f = { offset: 0, pending: null };
+  s.state.files.f = f;
+  const user = (uuid, content) => JSON.stringify({ type: 'user', uuid, timestamp: NOON, message: { role: 'user', content } });
+  const answer = JSON.parse(line('a'));
+  answer.message.content = [{ type: 'text', text: 'The log says [Request interrupted by user] here.' }];
+  s.ingest(JSON.stringify(answer), f);
+  s.ingest(user('u1', 'Why does it say [Request interrupted by user]?'), f);
+  s.ingest(user('u2', [{ type: 'tool_result', content: 'grep: [Request interrupted by user]' }]), f);
+  s.ingest(user('u3', '[Request interrupted by user]'), f);
+  s.ingest(user('u4', [{ type: 'text', text: '[Request interrupted by user for tool use]' }]), f);
+  const day = s.getReport(7, NOW).days[0];
+  assert.deepEqual([day.requests, day.canceled], [1, 2]);
 });

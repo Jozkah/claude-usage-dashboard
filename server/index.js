@@ -19,7 +19,7 @@ import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { startTokenScanner, getTokenReport, mockTokenReport } from './tokens.js';
+import { startTokenScanner, flushTokens, getTokenReport, mockTokenReport } from './tokens.js';
 import { createOtherUsageStore, mergeReports } from './other-usage.js';
 import { priceFor } from './pricing.js';
 import { createUsageSnapshot } from './usage-snapshot.js';
@@ -849,6 +849,7 @@ if (isEntryPoint()) {
   start().then((server) => {
     const shutdown = () => {
       flushHistory();
+      flushTokens();
       server.close();
       setTimeout(() => process.exit(0), 1500).unref();
     };
