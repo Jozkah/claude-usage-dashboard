@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createBackup, listBackups, backupsDir, moveToTrash, writeFileAtomic, pruneOldChatBackups } from './sync-support.js';
+import { createBackup, listBackups, backupsDir, moveToTrash, writeFileAtomic, pruneOldChatBackups, withSyncLock } from './sync-support.js';
 
 test('backups land in the state dir backups folder, are unique and pruned', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-support-'));
@@ -84,4 +84,23 @@ test('old chat backups are removed by age, everything else is left alone', () =>
     assert.equal(pruneOldChatBackups([root, path.join(root, 'missing')], { now }), 2);
     assert.deepEqual(fs.readdirSync(root).sort(), [names.newChat, names.config, names.pointer].sort());
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('two syncs never overlap, and a lock of a process that ended does not block', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-lock-'));
+  try {
+    const events = [];
+    const work = (name) => () => new Promise((resolve) => { events.push(`${name} starts`); setTimeout(() => { events.push(`${name} ends`); resolve(name); }, 150); });
+    assert.deepEqual(await Promise.all([withSyncLock(stateDir, work('a')), withSyncLock(stateDir, work('b'))]), ['a', 'b']);
+    assert.deepEqual(events, ['a starts', 'a ends', 'b starts', 'b ends']);
+    const lock = path.join(stateDir, 'sync.lock');
+    fs.writeFileSync(lock, '999999999');
+    assert.equal(await withSyncLock(stateDir, async () => 'done', { waitMs: 0 }), 'done');
+    fs.writeFileSync(lock, String(process.pid));
+    await assert.rejects(withSyncLock(stateDir, async () => 'done', { waitMs: 0 }), /still running/);
+    fs.utimesSync(lock, new Date(0), new Date(0));
+    assert.equal(await withSyncLock(stateDir, async () => 'done', { waitMs: 0 }), 'done');
+    await assert.rejects(withSyncLock(stateDir, async () => { throw new Error('boom'); }), /boom/);
+    assert.equal(fs.existsSync(lock), false);
+  } finally { fs.rmSync(stateDir, { recursive: true, force: true }); }
 });

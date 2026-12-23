@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import { Copy, Hourglass, LayoutGrid, List, Link2, LogIn, MessagesSquare, Monitor, Plus, RefreshCw, Tags, Terminal, Trash2, Users, WifiOff, X } from 'lucide-react';
-import { openClaude, removeAccount, setTeamSeat, shareLocalChats, syncAllAccounts, startAccountLogin, syncCodeSetup, syncDesktopChats, syncDesktopLabels, useNow, useUsage } from './lib/api';
+import { Copy, Hourglass, LayoutGrid, List, Link2, LogIn, MessagesSquare, Monitor, Plus, RefreshCw, RotateCw, Terminal, Trash2, Users, WifiOff, X } from 'lucide-react';
+import { openClaude, removeAccount, restartDesktop, setTeamSeat, shareLocalChats, syncAllAccounts, startAccountLogin, syncCodeSetup, syncDesktopChats, useNow, useUsage } from './lib/api';
 import { useTheme } from './lib/theme';
 import { useAlerts, useNotifyPref } from './lib/alerts';
 import { useEffectsPref } from './lib/effects';
@@ -39,6 +39,8 @@ export default function App() {
   const [toRemove, setToRemove] = useState<Account | null>(null);
   const [removeError, setRemoveError] = useState('');
   const [removing, setRemoving] = useState(false);
+  const [toRestart, setToRestart] = useState<Account | null>(null);
+  const [restarting, setRestarting] = useState<string | null>(null);
   const [contextAccount, setContextAccount] = useState<{ account: Account; x: number; y: number } | null>(null);
   const [setup, setSetup] = useState<{ open: boolean; sourceId: string; targetId: string }>({ open: false, sourceId: '', targetId: '' });
   const [notice, setNotice] = useState<string | null>(null);
@@ -106,14 +108,16 @@ export default function App() {
       { group: 'Open', icon: <Terminal />, label: 'Open Claude Code', hint: `In a new terminal as ${target.name}.`, run: () => void runAction(() => openClaude(target.id, 'code', target.name), 'Could not open Claude Code.') },
       { group: 'Open', icon: <Monitor />, label: 'Open Claude Desktop', hint: 'Its Desktop login is separate: log out in Desktop once, then sign in to this account.', run: () => void runAction(() => openClaude(target.id, 'desktop', target.name), 'Could not open Claude Desktop.') },
     ];
+    if (target.desktop?.canRestart) {
+      out.push({ group: 'Open', icon: <RotateCw />, label: 'Restart Claude Desktop', hint: 'Shows what changed in the other accounts.', run: () => { setContextAccount(null); setToRestart(target); } });
+    }
     // source for chat sharing: the 'personal' account when present, otherwise any other account
     const source = claude.find((a) => a.id === 'personal' && a.id !== target.id) ?? claude.find((a) => a.id !== target.id);
     if (source) {
       out.push(
         { group: 'Sync', icon: <RefreshCw />, label: 'Sync all accounts', hint: 'Chats, skills, commands, agents and plugins.', run: () => void runAction(syncAllAccounts, 'Could not sync the accounts.') },
         { group: 'Sync', icon: <Link2 />, label: `Share ${source.name} chats here`, hint: 'Links its Claude Code chat history into this account.', run: () => void runAction(() => shareLocalChats(source.id, target.id, target.name), 'Could not share local chats.') },
-        { group: 'Sync', icon: <MessagesSquare />, label: 'Sync Desktop chats', hint: 'Across every Claude Desktop profile.', run: () => void runAction(syncDesktopChats, 'Could not sync Desktop sessions.') },
-        { group: 'Sync', icon: <Tags />, label: 'Sync Desktop names and groups', run: () => void runAction(syncDesktopLabels, 'Could not sync Desktop names and groups.') },
+        { group: 'Sync', icon: <MessagesSquare />, label: 'Sync Claude Desktop now', hint: 'Chats, names and groups. Also happens by itself.', run: () => void runAction(syncDesktopChats, 'Could not sync Claude Desktop.') },
         { group: 'Sync', icon: <Copy />, label: 'Copy plugins and skills…', hint: 'Pick what to copy from another account.', run: () => { setContextAccount(null); setSetup({ open: true, sourceId: source.id, targetId: target.id }); } },
       );
     }
@@ -167,6 +171,7 @@ export default function App() {
   const closeAdd = useCallback(() => setAddOpen(false), []);
   const onAdded = useCallback(() => void refresh(true), [refresh]);
   const closeRemove = useCallback(() => { setToRemove(null); setRemoveError(''); }, []);
+  const closeRestart = useCallback(() => setToRestart(null), []);
   const closeContext = useCallback(() => setContextAccount(null), []);
   const closeSetup = useCallback(() => setSetup((s) => ({ ...s, open: false })), []);
   const runSetup = useCallback((sourceId: string, targetId: string) => {
@@ -188,6 +193,16 @@ export default function App() {
     } finally {
       setRemoving(false);
     }
+  };
+
+  const confirmRestart = async () => {
+    if (!toRestart || restarting) return;
+    const { id, name } = toRestart;
+    setToRestart(null);
+    setRestarting(id);
+    await runAction(() => restartDesktop(id, name), 'Could not restart Claude Desktop.');
+    setRestarting(null);
+    void refresh(true);
   };
 
   const ok = accounts.filter((a) => a.status === 'ok' && a.windows?.length);
@@ -291,6 +306,7 @@ export default function App() {
                       <ErrorBoundary key={a.id} label={a.name}>
                         <AccountRow
                           account={a} now={now} best={!!best && best.id === a.id && selected === 'all'} onRemove={setToRemove} onLogin={signInForUsage}
+                          onRestart={setToRestart} restarting={restarting === a.id}
                           onContextMenu={(e) => openAccountMenu(a, e)} onMenu={(el) => openMenuFromButton(a, el)} onLongPress={(x, y) => openMenuAt(a, x, y)}
                         />
                       </ErrorBoundary>
@@ -344,6 +360,16 @@ export default function App() {
       )}
 
       <SyncSetupDialog open={setup.open} accounts={accounts} defaultSourceId={setup.sourceId} defaultTargetId={setup.targetId} onClose={closeSetup} onRun={runSetup} />
+
+      <Modal open={!!toRestart} onClose={closeRestart} title={`Restart Claude Desktop for ${toRestart?.name ?? ''}?`}>
+        <p className="text-sm text-muted-fg">
+          The window closes and opens again with the chats, names and groups of all accounts. Terminals, previews and scheduled prompts in that window stop.
+        </p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button onClick={closeRestart} className="rounded-lg border border-line px-3.5 py-2 text-sm transition-colors hover:bg-frame">Cancel</button>
+          <button onClick={() => void confirmRestart()} className="rounded-lg bg-primary px-3.5 py-2 text-sm font-medium text-primary-fg transition-opacity hover:opacity-90">Restart</button>
+        </div>
+      </Modal>
 
       <Modal open={!!toRemove} onClose={closeRemove} title="Remove account?">
         <p className="text-sm text-muted-fg">

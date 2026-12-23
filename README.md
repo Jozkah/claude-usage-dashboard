@@ -33,7 +33,7 @@ npm run build
 npm start          # http://localhost:4777
 ```
 
-On Windows, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-windows.ps1` once after building. It adds a Dashboard Desktop shortcut and starts the background sync service at sign-in. The background launcher keeps the browser closed; open <http://localhost:4777> when needed. `scripts/open-dashboard.ps1` starts the service and opens the browser.
+On Windows, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-windows.ps1` once after building. It adds a Dashboard Desktop shortcut and starts the background sync service at sign-in. After moving the project folder, start the dashboard once from its new place: it corrects its own sign-in entries. The background launcher keeps the browser closed; open <http://localhost:4777> when needed. `scripts/open-dashboard.ps1` starts the service and opens the browser.
 
 ### Move account setup to a Mac
 
@@ -55,8 +55,6 @@ npm start
 Open <http://localhost:4777>. Use each account's **Sign in for usage** action once on the Mac; Claude Code stores macOS logins in Keychain. **Open Claude Code** starts a Terminal session with that account's `CLAUDE_CONFIG_DIR`. **Open Claude Desktop** starts a separate `--user-data-dir` profile for each Claude account; sign in to each Desktop profile once and start a local Code chat so the dashboard can discover its session folder. Local Claude Code projects, skills, commands, agents and plugins then sync between the accounts on that Mac.
 
 The account manifest recreates your account list. Windows chat files remain on Windows unless you transfer those files separately; the dashboard does not copy local transcripts between computers. Claude.ai chats belong to the signed-in Claude account and appear through Claude itself.
-
-When two Desktop profiles resume one local chat into different Claude Code transcripts, the background sync preserves the older transcript as a separate branch and updates the shared chat pointer after each target Desktop profile closes. Claude Desktop keeps open chats in memory, so a second open native pane may show older messages until that profile is reopened.
 
 ## Run it in Docker
 
@@ -93,27 +91,33 @@ Use **Add account** in the sidebar for others: give it a name and the account's 
 
 Max 5x and Max 20x cards omit the five-hour session window, including old cached readings. Other plans retain any five-hour window returned by their account's usage response.
 
-On Windows, [scripts/claude-work.cmd](scripts/claude-work.cmd) launches Claude Desktop with a separate Work app profile. For a Desktop icon, create a shortcut to `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "<repo>\scripts\claude-work.ps1"` ([scripts/claude-work.ps1](scripts/claude-work.ps1)); leave launcher files in the repository so their relative paths work. Run `scripts/claude-work.cmd --cli` from a terminal when you want interactive Work Claude Code; other arguments pass through to the CLI. [scripts/claude-third.ps1](scripts/claude-third.ps1) opens an isolated Third profile; [scripts/claude-work2.ps1](scripts/claude-work2.ps1) opens Work2. Sign in to each account separately once. Profile launchers start background sync and copy available local chats, titles, and Personal's sidebar before opening an existing profile. After first sign-in, close and reopen that profile once so its new account scope can receive sidebar groups. Logins stay separate.
+On Windows, [scripts/claude-work.cmd](scripts/claude-work.cmd) launches Claude Desktop with a separate Work app profile. For a Desktop icon, create a shortcut to `powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "<repo>\scripts\claude-work.ps1"` ([scripts/claude-work.ps1](scripts/claude-work.ps1)); leave launcher files in the repository so their relative paths work. Run `scripts/claude-work.cmd --cli` from a terminal when you want interactive Work Claude Code; other arguments pass through to the CLI. [scripts/claude-third.ps1](scripts/claude-third.ps1) opens an isolated Third profile; [scripts/claude-work2.ps1](scripts/claude-work2.ps1) opens Work2. Sign in to each account separately once. The launchers start the dashboard and bring the profile's chats and sidebar up to date before its window opens; for a profile that is already open they only bring the window to the front. After the first sign-in, restart that window once so it can receive the sidebar groups. Logins stay separate.
+
+## Claude Desktop accounts
+
+Every Claude Desktop profile on this computer keeps the same local Code chats: new chats, later messages, names, stars, archive state, and the sidebar groups with their order. On Windows these are Personal, Work and every profile under `%LOCALAPPDATA%\ClaudeProfiles`. It happens by itself while the dashboard runs: about every ten seconds, right after a Claude window closes, and before a launcher opens one. The latest change counts, whichever account it was made in. Set `DESKTOP_AUTO_SYNC=0` to turn it off.
+
+Claude Desktop reads its chats and sidebar only while it starts. An open window therefore does not show what changed in other accounts until its next start. Its row in the dashboard says how many changes are waiting and offers **Restart window** (Windows). The restart waits until the window has saved everything and is refused while a chat is working; terminals, previews and scheduled prompts in that window stop.
+
+- A chat that was continued separately in two accounts is kept twice: the older version becomes a chat of its own, named like *Fix login (work branch)*.
+- A chat without a group joins the group of the other chats from the same folder. Scratch chats go into **General**, chats from the VS Code extension into a group named after their folder. A chat you take out of its group stays out.
+- Before the dashboard replaces the settings or sidebar of a profile, or undoes something in a chat record, it saves a copy in `~/.claude-usage-sync/backups`. Copies of chat records are removed after 30 days; deleted chats go to `~/.claude-usage-sync/trash`.
+- The sidebar of a profile is written only while its window is closed, including the tray icon. This uses undocumented Claude storage and may need an update when Claude changes its format. The approach adapts [claude-desktop-session-sync](https://github.com/RasmusKD/claude-desktop-session-sync); see [third-party notices](THIRD_PARTY_NOTICES.md).
+- Do not work on one chat in two windows at the same time. Cloud chats, connectors and Customize plugins belong to each Claude account and are not copied.
 
 ## Share local Claude Code chats
 
-Right-click Work account card, then choose **Share Personal CLI chats with Work**. Dashboard links Work's `projects` folder to Personal's local Claude Code transcripts. In Work Desktop Code, start a local session and type `/resume` to search and open a CLI chat.
-
-For local Desktop chats, choose **Sync local Desktop chats across profiles** in any non-Personal account menu. On Windows, dashboard checks every 10 seconds and copies new Desktop session records, including forked child records, among Personal, Work, and any additional isolated Desktop profiles found under `%LOCALAPPDATA%\ClaudeProfiles`. Set `DESKTOP_AUTO_SYNC=0` to disable this. When a profile fully closes, dashboard backs up and repairs stale records from newer continuations, then corrects stale branch metadata. Other profiles may stay open. Reopen closed profile to refresh existing chat panes; Claude Desktop does not reload modified local storage while open. Account logins stay separate. Avoid editing same session concurrently in multiple profiles. Cloud chats, account-specific connectors, and Customize plugins do not move with local session records.
+*Sync all accounts* in an account's ⋮ menu links its `projects` folder to the local Claude Code transcripts of the first account, so `/resume` finds the same chats everywhere. This also happens by itself every 15 minutes. **Share Personal chats here** does it for one account.
 
 On Windows, the dashboard reads Claude Desktop's local `main.log` cycle-health events to mark chats paused by a five-hour limit. It matches Desktop session IDs to Claude Code session IDs and clears the paused state after the reset or a healthy cycle. This depends on Claude's current log format; when that format changes, chat state falls back to the ordinary session status. Claude Code login data identifies a Team plan but does not disclose whether its seat is Standard or Premium. The dashboard shows `Team (seat unknown)` until you confirm Standard or Premium from the account menu. Confirm the tier with your organization admin; this label is only local dashboard metadata.
-
-Chat titles and custom sidebar groups use separate Desktop profile settings. Dashboard uses Personal's group names, assignments, and saved order for other discovered profiles. It writes only profiles that have fully exited, including tray processes, and backs up their config and Local Storage. Reopen closed profiles to refresh sidebars. This uses undocumented Claude storage and may need an update when Claude changes its format. Group storage approach adapts [claude-desktop-session-sync](https://github.com/RasmusKD/claude-desktop-session-sync); see [third-party notices](THIRD_PARTY_NOTICES.md).
 
 Remote Control belongs to the signed-in Claude Code account. To connect every new Work session automatically, set `remoteControlAtStartup` to `true` in `~/.claude-work/settings.json`. Personal and Work create separate remote sessions; switching accounts does not transfer an active Remote Control connection.
 
 Crossing organizations can show a Claude Code notice about earlier thinking. [Anthropic binds some thinking blocks to the account that created them](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking); another account cannot reuse those blocks. Visible chat history still loads, but Claude must reason again from that history. The dashboard cannot make account-bound private thinking transferable. Run `/compact` after switching if you want Claude to summarize the visible history into a shorter working context; this may use tokens and does not recover old thinking.
 
-Choose **Copy local Code plugins and skills to Work** to copy missing locally installed plugins, their cache and marketplaces, and local skills from Personal. It preserves Work's existing plugin choices and never copies login files, hooks, permission settings, or account-managed skills. This copies about 300 MB on a typical configured machine. Claude Desktop Customize plugins and connectors sync through each Claude account separately and cannot be copied by this dashboard.
+Choose **Copy plugins and skills…** to copy missing locally installed plugins, their cache and marketplaces, and local skills from another account. It preserves the account's existing plugin choices and never copies login files, hooks, permission settings, or account-managed skills. This copies about 300 MB on a typical configured machine. Claude Desktop Customize plugins and connectors sync through each Claude account separately and cannot be copied by this dashboard.
 
-Desktop groups sessions by their recorded working folders. Background sidebar sync assigns ungrouped chats to an existing custom group when their exact working folder matches a grouped chat. Scratch sessions without a project match go into **General**. Personal's explicit assignments take priority across profiles. Changes appear after each Desktop profile fully exits, including its tray process, and reopens. This does not change working folders or chat contents. To see a flat list, turn off **Group by project** above Recents.
-
-This action needs dashboard running directly on same computer as Claude Code. It is unavailable in Docker demo mode and cannot link a read-only container mount.
+These actions need the dashboard to run directly on the computer with Claude Code. They are unavailable in Docker and with sample data.
 
 ## Settings (environment variables)
 
@@ -131,9 +135,9 @@ This action needs dashboard running directly on same computer as Claude Code. It
 | `ACCOUNT_AUTO_SYNC` | on | `0` stops the 15-minute automatic account sync. It links every account's `projects` folder to the first account's (shared Claude Code chats) and copies missing skills, commands, agents, plugins and marketplaces between all accounts. It never overwrites or deletes. Run it on demand from an account's ⋮ menu → *Sync all accounts* |
 | `DASHBOARD_NO_REFRESH` | off | `1` stops the dashboard renewing expired Claude Code logins. By default it uses the stored refresh token (like Claude Code does) and writes the new tokens back to that folder's `.credentials.json` |
 | `DASHBOARD_TOKEN` | unset | Shared secret for mutating routes (add/delete account, sign-in, sync). Send as `X-Dashboard-Token` or `Authorization: Bearer`, or open `/?token=...` once to set a cookie. With `ALLOW_ANY_HOST=1` and no token, those routes return 403 |
-| `DASHBOARD_SYNC_STATE_DIR` | `<DATA_DIR or home>/.claude-usage-sync` | Where sync baselines and state are kept |
+| `DASHBOARD_SYNC_STATE_DIR` | `<DATA_DIR or home>/.claude-usage-sync` | Where the state of the sync, its backups and deleted chats are kept |
 | `NO_OPEN` | off | `1` stops it opening the browser on start |
-| `DESKTOP_AUTO_SYNC` | on for direct Windows and macOS installs | `0` disables automatic copying of new local Desktop session records |
+| `DESKTOP_AUTO_SYNC` | on for direct Windows and macOS installs | `0` stops the automatic sync of chats and sidebar groups between Claude Desktop profiles. *Sync Claude Desktop now* in the ⋮ menu still works |
 
 Security: the server checks the `Host` and `Origin` headers so other web pages cannot read your usage. `ALLOW_ANY_HOST=1` switches the Host check off, so only use it on a trusted network. In Docker keep the published port on loopback (`127.0.0.1:4777:4777`, as in `docker-compose.yml`). The image listens on `0.0.0.0` inside the container, so a bare `docker run -p 4777:4777` exposes it to your network.
 
@@ -151,7 +155,7 @@ npm run test:coverage
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) runs typecheck, lint and tests on pushes to `main` and on pull requests.
-`classic-level` (native, Windows desktop label sync only) is an optional dependency; the server and Docker image run without it.
+`classic-level` (native, only for the sidebar groups of Claude Desktop) is an optional dependency; the server and Docker image run without it.
 Windows launchers write logs to `data/` (`dashboard-watchdog.log`, `dashboard-server.log`, `launcher.log`). The watchdog honors `PORT`.
 
 ## How it works, and what to know

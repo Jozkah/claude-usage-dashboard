@@ -1,8 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { mergeDesktopLabelSnapshotsThreeWay } from './desktop-auto-label-sync.js';
+import { mergeSidebars } from './sidebar-merge.js';
 import { organizeDesktopFolders } from './desktop-folder-organizer.js';
-import { createBackup, writeFileAtomic, loadState, saveState } from './sync-support.js';
+import { createChatIndex, listLeaves } from './desktop-profiles.js';
+import { desktopStartedAt } from './desktop-running.js';
+import { createBackup, listBackups, writeFileAtomic, loadState, saveState } from './sync-support.js';
+
+/*
+ * Keeps the sidebar of all Claude Desktop accounts the same: groups, which chat is in which group, and their order.
+ *
+ * Desktop holds the sidebar in memory and in its Local Storage database, which nobody else can open while it runs, and
+ * mirrors it to claude_desktop_config.json. So every account can be read at any time, but only closed ones are written.
+ */
 
 // Chromium Local Storage encoding and pending-marker behavior follow the
 // MIT-licensed claude-desktop-session-sync project by RasmusKD.
@@ -36,7 +45,7 @@ export async function desktopLabelSyncStatus() {
   catch (error) { return { available: false, error: error.message }; }
 }
 
-// Phase 1: open, validate and compute the write batch. Nothing is copied or changed here.
+// Checks the store and computes the write batch. Nothing is changed here.
 async function buildSidebarOps(db, scope, groups, sections) {
   const entries = new Map();
   let size = 0;
@@ -50,7 +59,7 @@ async function buildSidebarOps(db, scope, groups, sections) {
   const owner = entries.get('ccd-sync-owner');
   const pending = entries.get('ccd-sync-pending:ccd/dframe-store');
   if (!storeRecord || !groupsRecord || !sectionsRecord || !owner || decode(owner.value) !== scope.split('/')[0]) {
-    throw Object.assign(new Error('Work sidebar store does not match its account scope.'), { code: 'SCOPE_OWNER_MISMATCH' });
+    throw Object.assign(new Error('The sidebar store belongs to another account.'), { code: 'SCOPE_OWNER_MISMATCH' });
   }
   if (pending && decode(pending.value) !== scope) throw new Error('Another account has an unsent sidebar change.');
   const store = JSON.parse(decode(storeRecord.value));
@@ -90,334 +99,183 @@ async function buildSidebarOps(db, scope, groups, sections) {
   return ops;
 }
 
-// Validates first, backs up only when a write is about to happen, and removes that
-// backup again if the write fails. `beforeCommit` runs after validation and may return a
-// rollback function that is called when the LevelDB batch fails.
-/** @param {string} profile @param {string} scope @param {any} groups @param {any} sections @param {{ beforeCommit?: Function, stateDir?: string }} [options] */
-async function writeSidebarStore(profile, scope, groups, sections, { beforeCommit, stateDir } = {}) {
+async function openStore(folder) {
   const ClassicLevel = await loadClassicLevel();
-  const root = path.join(profile, 'Local Storage', 'leveldb');
-  const open = async () => {
-    const db = new ClassicLevel(root, { keyEncoding: 'buffer', valueEncoding: 'buffer', createIfMissing: false });
-    await db.open(); // refuses writes while Claude holds the LevelDB lock
-    return db;
-  };
-  let ops;
-  const reader = await open();
-  try { ops = await buildSidebarOps(reader, scope, groups, sections); }
-  finally { await reader.close(); }
+  const db = new ClassicLevel(folder, { keyEncoding: 'buffer', valueEncoding: 'buffer', createIfMissing: false });
+  await db.open(); // refused while Claude holds the lock
+  return db;
+}
 
+// Works out the change on the backup copy, so the real store is only open for the write itself: a Claude that starts
+// meanwhile could not open it. `beforeCommit` runs right before the write and returns a function that undoes it.
+/** @param {string} profile @param {string} scope @param {any} groups @param {any} sections @param {{ beforeCommit: () => () => void, stateDir?: string }} options */
+async function writeSidebarStore(profile, scope, groups, sections, { beforeCommit, stateDir }) {
+  const root = path.join(profile, 'Local Storage', 'leveldb');
   const backup = createBackup(root, '', { keep: 3, stateDir });
-  let rollback = null;
+  let undo = null;
   try {
-    rollback = (await beforeCommit?.()) || null;
-    const writer = await open();
-    try { await writer.batch(ops); }
-    finally { await writer.close(); }
-    return backup;
+    const copy = await openStore(backup);
+    let ops;
+    try { ops = await buildSidebarOps(copy, scope, groups, sections); }
+    finally { await copy.close(); }
+    if (desktopStartedAt(profile) !== null) throw new Error('Claude was opened in the meantime.');
+    undo = beforeCommit();
+    const store = await openStore(root);
+    try { await store.batch(ops); }
+    finally { await store.close(); }
   } catch (error) {
-    try { await rollback?.(); } catch { /* keep the original error */ }
+    try { undo?.(); } catch { /* keep the original error */ }
     fs.rmSync(backup, { recursive: true, force: true });
     throw error;
   }
 }
 
-function readConfig(configPath) {
-  return JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^﻿/, ''));
+const parseConfig = (text) => JSON.parse(text.replace(/^\uFEFF/, ''));
+
+/** Settings a crash left unreadable: Desktop would replace them with defaults, so go back to the newest good backup. */
+function restoreConfig(configPath, stateDir) {
+  for (const backup of listBackups(configPath, '', { stateDir }).reverse()) {
+    const text = fs.readFileSync(backup, 'utf8');
+    let config;
+    try { config = parseConfig(text); } catch { continue; }
+    createBackup(configPath, 'damaged', { stateDir });
+    writeFileAtomic(configPath, text);
+    console.warn(`Desktop settings were damaged and have been restored from ${backup}`);
+    return config;
+  }
+  throw new Error('The Desktop settings are damaged and there is no backup.');
 }
 
-// A profile can sign in several accounts, giving several sidebar scopes ("<account>/<org>").
-// Each scope is its own participant in the merge; its chats are the pointers in the session
-// folders of that account. With a single scope every session folder counts (legacy layout).
-function readProfile(profile) {
+/** @param {[string, any]} a @param {[string, any]} b */
+const byKey = (a, b) => a[0] < b[0] ? -1 : 1;
+
+/** @returns {import('./sidebar-merge.js').Layout} */
+function layoutOf(prefs, scope) {
+  const state = prefs['dframe-group-scopes']?.[scope] || {};
+  return {
+    groups: state.groups || [],
+    assignments: Object.entries(state.assignments || {}).sort(byKey),
+    order: Object.entries(state.order || {}).filter(([, chats]) => chats.length).sort(byKey),
+    manuals: prefs['dframe-code-sections'][scope].sections.filter((section) => section.kind === 'manual').map(({ order, ...section }) => section),
+    ...(state.filedApart && { apart: state.filedApart }),
+  };
+}
+
+/** The sidebars of one Desktop profile: one per account that signed in to it. None before the Code tab was opened once. */
+function readSidebars(id, profile, { mayRestore, stateDir }) {
   const configPath = path.join(profile, 'claude_desktop_config.json');
-  const config = readConfig(configPath);
-  const prefs = config.preferences?.epitaxyPrefs;
-  const sectionScopes = prefs?.['dframe-code-sections'];
-  const scopeKeys = sectionScopes && typeof sectionScopes === 'object' ? Object.keys(sectionScopes) : [];
-  if (!prefs || !scopeKeys.length) {
-    throw new Error(`No Desktop sidebar scope found in profile ${profile}; sign in to Claude Desktop with this profile first.`);
+  let config;
+  try { config = parseConfig(fs.readFileSync(configPath, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return [];
+    if (!(error instanceof SyntaxError) || !mayRestore) throw error;
+    config = restoreConfig(configPath, stateDir);
   }
-  for (const scope of scopeKeys) {
-    const entry = sectionScopes[scope];
+  const prefs = config.preferences?.epitaxyPrefs || {};
+  const scopes = Object.keys(prefs['dframe-code-sections'] || {});
+  const leaves = listLeaves(profile);
+  return scopes.map((scope) => {
+    const entry = prefs['dframe-code-sections'][scope];
     if (!entry || typeof entry !== 'object' || (entry.sections !== undefined && !Array.isArray(entry.sections))) {
-      throw new Error(`Desktop sidebar schema changed in profile ${profile}: "dframe-code-sections" scope ${scope} has no sections list.`);
+      throw new Error(`The Desktop sidebar format has changed ("dframe-code-sections" of ${id} has no list of sections).`);
     }
     entry.sections ||= [];
-  }
-  const root = path.join(profile, 'claude-code-sessions');
-  const leaves = [];
-  for (const account of fs.readdirSync(root, { withFileTypes: true })) {
-    if (!account.isDirectory()) continue;
-    for (const device of fs.readdirSync(path.join(root, account.name), { withFileTypes: true })) {
-      if (device.isDirectory()) leaves.push({ account: account.name.toLowerCase(), leaf: path.join(root, account.name, device.name) });
-    }
-  }
-  const scopes = scopeKeys.map((scope) => {
-    const owner = scope.split('/')[0].toLowerCase();
-    const mine = leaves.filter((item) => item.account === owner);
-    // One scope and no folder named after it: fall back to every folder, as before.
-    const used = mine.length || scopeKeys.length > 1 ? mine : leaves;
-    const records = new Map();
-    for (const { leaf } of used) {
-      for (const file of fs.readdirSync(leaf)) {
-        if (!/^local_[0-9a-f-]+\.json$/i.test(file)) continue;
-        const filename = path.join(leaf, file);
-        let value;
-        try {
-          const full = JSON.parse(fs.readFileSync(filename, 'utf8'));
-          value = Object.fromEntries(['cliSessionId', 'sessionId', 'title', 'originCwd', 'cwd', 'adoptedFrom']
-            .filter((field) => Object.hasOwn(full, field)).map((field) => [field, full[field]]));
-        }
-        catch (error) { if (error instanceof SyntaxError) continue; throw error; }
-        const ids = [...new Set([value.cliSessionId, value.sessionId].filter(Boolean))];
-        if (!ids.length) continue;
-        const mtime = fs.statSync(filename).mtimeMs;
-        // Same-named pointers in several folders of one account: keep the most recently written.
-        const key = file.slice(0, -5);
-        if (!records.has(key) || records.get(key).mtime < mtime) records.set(key, { filename, value, ids, mtime });
-      }
-    }
-    return { scope, records };
-  });
-  return { configPath, config, prefs, scopes };
-}
-
-// Flattens a profile into merge participants (one per sidebar scope).
-function participantsOf(id, profilePath, profile) {
-  return profile.scopes.map(({ scope, records }) => ({
-    id: profile.scopes.length > 1 ? `${id}#${scope}` : id, profileId: id, profilePath,
-    configPath: profile.configPath, config: profile.config, prefs: profile.prefs, scope, records, scopeCount: profile.scopes.length,
-  }));
-}
-
-function snapshotOf(profile) {
-  const groups = profile.prefs['dframe-group-scopes']?.[profile.scope] || {};
-  const sections = profile.prefs['dframe-code-sections'][profile.scope].sections || [];
-  const sessionId = (key) => key.startsWith('code:')
-    ? `code:${profile.records.get(key.slice(5))?.value.sessionId || key.slice(5)}` : key;
-  const assignments = Object.entries(groups.assignments || {}).map(([key, group]) => [sessionId(key), group]).sort();
-  const order = Object.entries(groups.order || {}).map(([group, members]) =>
-    [group, members.map(sessionId)]).sort();
-  const manuals = sections.filter((section) => section.kind === 'manual').map((section) => ({
-    ...section, members: (section.members || []).map(sessionId),
-  }));
-  const known = [...profile.records.keys()].map((key) => sessionId(`code:${key}`));
-  return { groups: groups.groups || [], assignments, order, manuals, known };
-}
-
-// With several sidebar scopes, the scope whose chats changed most recently is the active one.
-export function desktopLabelSnapshot(profilePath) {
-  const all = participantsOf('profile', profilePath, readProfile(profilePath));
-  const newest = (participant) => Math.max(0, ...[...participant.records.values()].map((record) => record.mtime));
-  const active = all.sort((a, b) => newest(b) - newest(a))[0];
-  const { known, ...snapshot } = snapshotOf(active);
-  return snapshot;
-}
-
-function writeWithBackup(filename, value, stateDir) {
-  const backup = createBackup(filename, '', { stateDir });
-  writeFileAtomic(filename, JSON.stringify(value, null, 2) + '\n');
-  return backup;
-}
-
-// Picks one title per chat. The pointer file mtime is a poor rename signal, so the last
-// synced title is persisted: a profile whose title differs from it was renamed since.
-function syncDesktopTitles(profiles, targets = profiles, stateDir, sourceProfileId = null) {
-  let titles = 0;
-  const targetFiles = new Set(targets.flatMap((profile) => [...profile.records.values()].map((record) => record.filename)));
-  const state = loadState(stateDir, 'label-titles', {});
-  let stateChanged = false;
-  const byId = new Map();
-  for (const profile of profiles) {
-    for (const record of profile.records.values()) {
-      for (const id of record.ids) {
-        const peers = byId.get(id) || new Set();
-        peers.add(record);
-        byId.set(id, peers);
-      }
-    }
-  }
-  for (const [id, peerSet] of byId) {
-    const peers = [...peerSet];
-    if (peers.length < 2) continue;
-    const named = peers.filter((record) => typeof record.value.title === 'string' && record.value.title);
-    if (!named.length) continue;
-    const last = state[id];
-    const renamed = last === undefined ? [] : named.filter((record) => record.value.title !== last);
-    const candidates = renamed.length ? renamed : named;
-    // The source profile only breaks ties between candidates: a rename made anywhere else must not be reverted to the source's old title.
-    const sourceRecords = sourceProfileId
-      ? profiles.filter((profile) => profile.profileId === sourceProfileId)
-        .flatMap((profile) => [...profile.records.values()]).filter((record) => candidates.includes(record))
-      : [];
-    const newest = [...(sourceRecords.length ? sourceRecords : candidates)].sort((a, b) => b.mtime - a.mtime)[0];
-    let allUpdated = true;
-    for (const record of peers) {
-      if (record.value.title === newest.value.title) continue;
-      if (!targetFiles.has(record.filename)) { allUpdated = false; continue; }
-      const full = JSON.parse(fs.readFileSync(record.filename, 'utf8'));
-      full.title = newest.value.title;
-      writeWithBackup(record.filename, full, stateDir);
-      record.value.title = newest.value.title;
-      titles++;
-    }
-    // Only advance the baseline once every peer carries the title; otherwise a pending peer would look "renamed".
-    if (allUpdated && state[id] !== newest.value.title) { state[id] = newest.value.title; stateChanged = true; }
-  }
-  if (stateChanged) saveState(stateDir, 'label-titles', state);
-  return titles;
-}
-
-/** @param {string} personalProfile @param {string} workProfile @param {{ targetProfile?: string, stateDir?: string }} [options] */
-export async function syncMergedDesktopLabels(personalProfile, workProfile, { targetProfile = 'both', stateDir } = {}) {
-  if (!['personal', 'work', 'both'].includes(targetProfile)) throw new Error(`Invalid target profile: ${targetProfile}`);
-  return syncMergedDesktopLabelsMany({ personal: personalProfile, work: workProfile }, {
-    targetIds: targetProfile === 'both' ? ['personal', 'work'] : [targetProfile], stateDir,
+    // With a single account every chat folder counts, whatever its name.
+    const mine = leaves.filter((leaf) => path.basename(path.dirname(leaf)).toLowerCase() === scope.split('/')[0].toLowerCase());
+    const names = new Set((mine.length || scopes.length > 1 ? mine : leaves).flatMap((leaf) => fs.readdirSync(leaf)));
+    // Terminal and cloud chats have no record in these folders. They stay with the account that lists them.
+    const { assignments = {}, filedApart = [] } = prefs['dframe-group-scopes']?.[scope] || {};
+    const others = new Set([...Object.keys(assignments), ...filedApart].filter((chat) => !/^code:local_(?!cli_)/.test(chat)));
+    return { id: scopes.length > 1 ? `${id}#${scope}` : id, profileId: id, profile, configPath, prefs, scope, alone: scopes.length === 1,
+      time: fs.statSync(configPath).mtimeMs, knows: (chat) => others.has(chat) || names.has(`${chat.replace('code:', '')}.json`) };
   });
 }
 
-// A chat moved in one profile must win over the unchanged copies elsewhere. The shared baseline is only saved when every
-// profile syncs together, so each profile also remembers what it held at the last sync: a profile whose assignment differs
-// from that memory moved the chat since, and the newest such move (by config file time) is the result.
-const seenKey = (participant) => `${path.resolve(participant.profilePath)}|${participant.scope}`;
-
-function applyLatestMoves(merged, participants, snapshots, lastSeen) {
-  const lower = (value) => String(value ?? '').toLocaleLowerCase();
-  const idByKey = new Map(merged.groups.map((group) => [lower(group.name), group.id]));
-  const nameOf = (snapshot, groupId) => lower(snapshot.groups.find((group) => group.id === groupId)?.name);
-  const views = snapshots.map((snapshot, index) => {
-    const known = snapshot.known ? new Set(snapshot.known) : null;
-    const current = new Map(snapshot.assignments.map(([chat, groupId]) => [chat, nameOf(snapshot, groupId)]));
-    let time = 0;
-    try { time = fs.statSync(participants[index].configPath).mtimeMs; } catch { /* unreadable: oldest */ }
-    return { id: participants[index].id, known, current, last: lastSeen[seenKey(participants[index])], time };
-  });
-  const assignments = new Map(merged.assignments);
-  const chats = new Set([...assignments.keys(), ...views.flatMap((view) => [...view.current.keys()])]);
-  const moves = new Map(); // chat -> new group id (null: ungrouped)
-  for (const chat of chats) {
-    const moved = views.filter((view) => view.last && (!view.known || !chat.startsWith('code:') || view.known.has(chat))
-      && (view.current.get(chat) ?? null) !== (view.last[chat] ?? null));
-    if (!moved.length) continue;
-    const winner = moved.sort((a, b) => b.time - a.time)[0];
-    const key = winner.current.get(chat);
-    const target = key ? idByKey.get(key) : null;
-    if (key && !target) continue; // its group is gone from the merged set
-    if (target) assignments.set(chat, target); else assignments.delete(chat);
-    moves.set(chat, target ?? null);
-  }
-  if (!moves.size) return merged;
-  const result = [...assignments].sort(([a], [b]) => a.localeCompare(b));
-  // Only the moved chats change place in the per-group lists; everything else keeps the merged order.
-  const place = (groupId, members) => {
-    const kept = members.filter((chat) => !moves.has(chat));
-    for (const [chat, target] of moves) if (target === groupId) kept.push(chat);
-    return kept;
+/** The agreed layout as the settings of one account: only its own chats, and its other sections where they were. */
+function settingsFor({ prefs, scope, knows }, layout) {
+  const old = prefs['dframe-group-scopes']?.[scope];
+  const manuals = layout.manuals.map((manual) => ({ ...manual, members: manual.members.filter(knows) }));
+  const sections = prefs['dframe-code-sections'][scope].sections
+    .flatMap((section) => section.kind !== 'manual' ? [section] : manuals.length ? [manuals.shift()] : []);
+  const end = sections.findIndex((section) => section.kind === 'sessions');
+  sections.splice(end < 0 ? sections.length : end, 0, ...manuals);
+  return {
+    groups: { ...old, groups: layout.groups,
+      assignments: Object.fromEntries(layout.assignments.filter(([chat, group]) => group && knows(chat))),
+      order: Object.fromEntries(layout.order.map(([group, chats]) => [group, chats.filter(knows)])),
+      ...((layout.apart.length || old?.filedApart) && { filedApart: layout.apart.filter(knows) }) },
+    sections: sections.map((section, order) => ({ ...section, order })),
   };
-  const order = merged.order.map(([groupId, members]) => [groupId, place(groupId, members)]);
-  const manuals = merged.manuals.map((manual) => manual.members ? { ...manual, members: place(manual.id, manual.members) } : manual);
-  return { ...merged, assignments: result, order, manuals };
 }
 
-/** @param {Record<string, string>} profiles @param {{ targetIds?: string[], stateDir?: string, sourceId?: string }} [options] */
-export async function syncMergedDesktopLabelsMany(profiles, { targetIds = Object.keys(profiles), stateDir, sourceId } = {}) {
-  const ids = Object.keys(profiles);
-  if (ids.length < 2 || targetIds.some((id) => !Object.hasOwn(profiles, id))) {
-    throw new Error('Choose at least two Desktop profiles and valid target IDs.');
-  }
-  // One participant per profile, or per sidebar scope when a profile has several accounts.
-  const participants = ids.flatMap((id) => participantsOf(id, profiles[id], readProfile(profiles[id])));
-  const pids = participants.map((participant) => participant.id);
-  const baselines = loadState(stateDir, 'label-baselines', {});
-  const baselineKey = [...pids].sort().join('|');
-  if (sourceId && !participants.some((participant) => participant.profileId === sourceId)) throw new Error(`Source Desktop profile not found: ${sourceId}`);
-  // Groups and sections merge three-way against the last agreed baseline. A running Desktop keeps its newest sidebar
-  // in memory, so its files lag behind; treating any one profile's files as the master would overwrite a group or
-  // section created elsewhere the next time that profile closes. A profile's own additions therefore always survive.
-  let merged = mergeDesktopLabelSnapshotsThreeWay(participants.map(snapshotOf),
-    { baseline: baselines[baselineKey] || null, ids: pids });
-  if (sourceId) merged = { ...organizeDesktopFolders(merged, participants).snapshot, conflicts: merged.conflicts };
-  const snapshots = participants.map(snapshotOf);
-  const lastSeen = loadState(stateDir, 'label-lastseen', {});
-  merged = applyLatestMoves(merged, participants, snapshots, lastSeen);
-  const targets = participants.filter((participant) => targetIds.includes(participant.profileId));
-  const titles = syncDesktopTitles(participants, targets, stateDir, sourceId);
-  let updated = 0;
-  const failures = [];
-  const skippedScopes = [];
-  for (const profile of targets) {
-    const { id, profilePath } = profile;
-    const bySessionId = new Map();
-    for (const [key, record] of profile.records) bySessionId.set(record.value.sessionId, key);
-    const translate = (key) => {
-      if (!key.startsWith('code:')) return key;
-      const target = bySessionId.get(key.slice(5));
-      return target ? `code:${target}` : null;
-    };
-    const assignments = {};
-    for (const [key, groupId] of merged.assignments) {
-      const local = translate(key);
-      if (local) assignments[local] = groupId;
-    }
-    const order = {};
-    for (const [groupId, members] of merged.order) {
-      order[groupId] = [...new Set(members.map(translate).filter(Boolean))];
-    }
-    const oldState = profile.prefs['dframe-group-scopes']?.[profile.scope];
-    const oldSections = profile.prefs['dframe-code-sections'][profile.scope].sections;
-    const nonManuals = oldSections.filter((section) => section.kind !== 'manual').map((section) => structuredClone(section));
-    const manuals = merged.manuals.map((section) => ({ ...structuredClone(section),
-      members: [...new Set((section.members || []).map(translate).filter(Boolean))] }));
-    const sessionsIndex = nonManuals.findIndex((section) => section.kind === 'sessions');
-    nonManuals.splice(sessionsIndex < 0 ? nonManuals.length : sessionsIndex, 0, ...manuals);
-    nonManuals.forEach((section, index) => { section.order = index; });
-    const nextState = { ...oldState, groups: structuredClone(merged.groups), assignments, order };
-    if (JSON.stringify(oldState) === JSON.stringify(nextState) &&
-        JSON.stringify(oldSections) === JSON.stringify(nonManuals)) continue;
+function applySettings(prefs, scope, { groups, sections }) {
+  prefs['dframe-group-scopes'] = { ...prefs['dframe-group-scopes'], [scope]: groups };
+  prefs['dframe-code-sections'][scope].sections = sections;
+}
+
+/** How many chats sit in another group; 1 when only the groups themselves differ. */
+function countChanges(a, b) {
+  const [before, after] = [new Map(a.assignments), new Map(b.assignments)];
+  const moved = [...new Set([...before.keys(), ...after.keys()])].filter((chat) => before.get(chat) !== after.get(chat)).length;
+  return moved || Number(JSON.stringify(a.groups) !== JSON.stringify(b.groups));
+}
+
+/**
+ * @param {Record<string, string>} profiles id -> Desktop profile folder, the main account first
+ * @param {{ index?: ReturnType<typeof createChatIndex>, targets?: string[], stateDir?: string, errors?: { file: string, error: string }[] }} [options]
+ *   `targets`: the closed accounts, which are written. For the others `waiting` counts what their window does not show yet.
+ */
+export async function syncDesktopSidebars(profiles, { index = createChatIndex(), targets = Object.keys(profiles), stateDir, errors = [] } = {}) {
+  const accounts = [];
+  const records = new Map();
+  for (const [id, profile] of Object.entries(profiles)) {
     try {
-      // Config first (cheap to roll back), then LevelDB; the config is re-read right before it is written.
-      await writeSidebarStore(profilePath, profile.scope, nextState, nonManuals, {
+      for (const chat of index.read(profile)?.chats.values() || []) if (chat.facts && !records.has(chat.name)) records.set(chat.name, { value: chat.facts });
+      accounts.push(...readSidebars(id, profile, { mayRestore: targets.includes(id), stateDir }));
+    } catch (error) { errors.push({ file: profile, error: `${id}: ${error.message}` }); }
+  }
+
+  const saved = loadState(stateDir, 'sidebar-sync', null) || { agreed: null, seen: {} };
+  const seenKey = (account) => `${path.resolve(account.profile)}|${account.scope}`;
+  const sources = accounts.map((account) => ({ now: layoutOf(account.prefs, account.scope), before: saved.seen[seenKey(account)] || null,
+    knows: account.knows, time: account.time }));
+  // The latest change counts. Of accounts that take part for the first time, the one with the most sorted chats goes first.
+  sources.sort((a, b) => Number(!a.before) - Number(!b.before)
+    || (a.before ? a.time - b.time : b.now.assignments.length - a.now.assignments.length));
+  const agreed = organizeDesktopFolders(mergeSidebars(saved.agreed, sources), [{ records }]).snapshot;
+
+  const state = { agreed, seen: { ...saved.seen } };
+  const result = { groups: agreed.groups.length, assignments: agreed.assignments.filter(([, group]) => group).length, updated: 0, skippedScopes: [],
+    waiting: /** @type {Record<string, number>} */ ({}) };
+  for (const account of accounts) {
+    const { profileId, profile, configPath, prefs, scope } = account;
+    const current = layoutOf(prefs, scope);
+    state.seen[seenKey(account)] = current;
+    const next = settingsFor(account, agreed);
+    const nextPrefs = { 'dframe-code-sections': { [scope]: {} } };
+    applySettings(nextPrefs, scope, next);
+    const wanted = layoutOf(nextPrefs, scope);
+    if (!targets.includes(profileId)) { result.waiting[profileId] = (result.waiting[profileId] || 0) + countChanges(current, wanted); continue; }
+    if (JSON.stringify(wanted) === JSON.stringify(current)) continue;
+    try {
+      await writeSidebarStore(profile, scope, next.groups, next.sections, {
         stateDir,
         beforeCommit: () => {
-          const fresh = readConfig(profile.configPath);
-          const freshPrefs = fresh.preferences.epitaxyPrefs;
-          freshPrefs['dframe-group-scopes'] ||= {};
-          freshPrefs['dframe-group-scopes'][profile.scope] = nextState;
-          freshPrefs['dframe-code-sections'][profile.scope].sections = nonManuals;
-          const backup = writeWithBackup(profile.configPath, fresh, stateDir);
-          return () => writeFileAtomic(profile.configPath, fs.readFileSync(backup));
+          const config = parseConfig(fs.readFileSync(configPath, 'utf8'));
+          applySettings(config.preferences.epitaxyPrefs, scope, next);
+          const backup = createBackup(configPath, '', { stateDir });
+          writeFileAtomic(configPath, JSON.stringify(config, null, 2) + '\n');
+          return () => writeFileAtomic(configPath, fs.readFileSync(backup));
         },
       });
-      profile.prefs['dframe-group-scopes'] ||= {};
-      profile.prefs['dframe-group-scopes'][profile.scope] = nextState;
-      profile.prefs['dframe-code-sections'][profile.scope].sections = nonManuals;
-      updated++;
+      state.seen[seenKey(account)] = wanted;
+      result.updated++;
     } catch (error) {
-      // Local Storage only tracks the signed-in account; other scopes of a multi-account profile are read-only.
-      if (error.code === 'SCOPE_OWNER_MISMATCH' && profile.scopeCount > 1) skippedScopes.push(id);
-      else failures.push(`${id}: ${error.message}`);
+      // The store only holds the account that is signed in now; the others of the same profile cannot be written.
+      if (error.code === 'SCOPE_OWNER_MISMATCH' && !account.alone) result.skippedScopes.push(account.id);
+      else errors.push({ file: profile, error: `${account.id}: ${error.message}` });
     }
   }
-  if (failures.length) throw new Error(failures.join('; '));
-  // Remember what each profile holds now: the merged layout for written targets, its own for the rest.
-  const mergedKeys = (snapshot, known) => Object.fromEntries(merged.assignments
-    .filter(([chat]) => !known || !chat.startsWith('code:') || known.has(chat))
-    .map(([chat, groupId]) => [chat, String(merged.groups.find((group) => group.id === groupId)?.name ?? '').toLocaleLowerCase()]));
-  participants.forEach((participant, index) => {
-    const snapshot = snapshots[index];
-    const known = snapshot.known ? new Set(snapshot.known) : null;
-    const written = targets.includes(participant) && !skippedScopes.includes(participant.profileId);
-    lastSeen[seenKey(participant)] = written ? mergedKeys(snapshot, known)
-      : Object.fromEntries(snapshot.assignments.map(([chat, groupId]) => [chat, String(snapshot.groups.find((group) => group.id === groupId)?.name ?? '').toLocaleLowerCase()]));
-  });
-  saveState(stateDir, 'label-lastseen', lastSeen);
-  // Remember what every profile now agrees on, so later runs can tell deletions from additions.
-  if (targetIds.length === ids.length) {
-    baselines[baselineKey] = { profiles: pids, groups: merged.groups, assignments: merged.assignments,
-      order: merged.order, manuals: merged.manuals };
-    saveState(stateDir, 'label-baselines', baselines);
-  }
-  return { titles, groups: merged.groups.length, assignments: merged.assignments.length, updated, skippedScopes,
-    conflicts: merged.conflicts };
+  if (JSON.stringify(state) !== JSON.stringify(saved)) saveState(stateDir, 'sidebar-sync', state);
+  return result;
 }

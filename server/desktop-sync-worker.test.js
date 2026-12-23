@@ -54,4 +54,12 @@ test('manual Desktop sync is answered by the worker thread with a result or an e
   const later = await call('GET', '/api/chats/sync-status');
   assert.equal(later.status, 200);
   assert.equal(later.json.lastRun, null);
+  assert.equal(later.json.lastError, synced.json.error);
+});
+
+test('a window restart answers with a reason when there is no such window', async () => {
+  const restarted = await call('POST', '/api/accounts/personal/restart-desktop');
+  assert.equal(restarted.status, 409);
+  assert.ok(restarted.json.error.length > 0);
+  assert.equal((await call('POST', '/api/accounts/nobody/restart-desktop')).status, 404);
 });

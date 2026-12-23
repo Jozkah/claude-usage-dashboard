@@ -1,7 +1,6 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { sessionLeaves } from './desktop-chat-sync.js';
+import { createChatIndex } from './desktop-profiles.js';
 import { loadState, saveState, writeFileAtomic } from './sync-support.js';
 
 // Chats started in the Claude Code VS Code extension only exist as CLI transcripts
@@ -11,7 +10,6 @@ import { loadState, saveState, writeFileAtomic } from './sync-support.js';
 // from another surface. The folder group is assigned later by the label sync.
 
 const EDGE = 96 * 1024;
-const POINTER = /^local_[0-9a-f-]+\.json$/i;
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function readEdges(file, size) {
@@ -50,8 +48,13 @@ export function describeTranscript(file) {
   return { cwd, title, model, createdAt: created, lastActivityAt: stat.mtimeMs, permissionMode: first.find((record) => record.permissionMode)?.permissionMode || 'default' };
 }
 
-/** Transcripts written by the VS Code extension under one Claude config directory. */
-export function findVscodeTranscripts(configDir = path.join(os.homedir(), '.claude'), { minAgeMs = 60_000, now = Date.now() } = {}) {
+/**
+ * Transcripts written by the VS Code extension under one Claude config directory.
+ * @param {string} configDir
+ * @param {{ minAgeMs?: number, now?: number, skip?: (id: string) => boolean, seen?: Map<string, any> }} [options]
+ *   `seen` remembers what was found in each file, so only new and changed transcripts are read.
+ */
+export function findVscodeTranscripts(configDir, { minAgeMs = 60_000, now = Date.now(), skip = () => false, seen = new Map() } = {}) {
   const root = path.join(configDir, 'projects');
   const found = [];
   let folders;
@@ -59,76 +62,68 @@ export function findVscodeTranscripts(configDir = path.join(os.homedir(), '.clau
   for (const folder of folders) {
     if (!folder.isDirectory()) continue;
     for (const name of fs.readdirSync(path.join(root, folder.name))) {
-      const id = name.slice(0, -'.jsonl'.length);
+      const id = name.slice(0, -'.jsonl'.length).toLowerCase();
       if (!name.endsWith('.jsonl') || !ID.test(id)) continue;
       const file = path.join(root, folder.name, name);
+      if (skip(id)) { seen.delete(file); continue; }
       try {
-        if (now - fs.statSync(file).mtimeMs < minAgeMs) continue; // still being written
-        const info = describeTranscript(file);
-        if (info) found.push({ cliSessionId: id.toLowerCase(), file, ...info });
+        const { size, mtimeMs } = fs.statSync(file);
+        if (now - mtimeMs < minAgeMs) continue; // still being written
+        let entry = seen.get(file);
+        if (entry?.size !== size || entry.mtimeMs !== mtimeMs) seen.set(file, entry = { size, mtimeMs, info: describeTranscript(file) });
+        if (entry.info) found.push({ cliSessionId: id, file, ...entry.info });
       } catch { /* unreadable transcript: skip */ }
     }
   }
   return found;
 }
 
-function knownSessionIds(profile) {
+/**
+ * Writes an adopted pointer for every VS Code chat that no Desktop account lists yet; the chat sync copies it to the
+ * other accounts. A chat that was imported once is remembered, so deleting it in Desktop does not bring it back.
+ * @param {Record<string, string>} profiles id -> Desktop profile folder
+ * @param {{ configDirs: Record<string, string>, index?: ReturnType<typeof createChatIndex>, stateDir?: string, minAgeMs?: number, seen?: Map<string, any> }} options
+ *   `configDirs`: id -> Claude config folder of the account. Accounts usually share one projects folder; it is read once.
+ */
+export function importVscodeChats(profiles, { configDirs, index = createChatIndex(), stateDir, minAgeMs, seen }) {
+  const views = Object.keys(profiles).map((id) => ({ id, view: index.read(profiles[id]) }));
   const known = new Set();
-  const root = path.join(profile, 'claude-code-sessions');
-  let accounts = [];
-  try { accounts = fs.readdirSync(root, { withFileTypes: true }); } catch { return known; }
-  for (const account of accounts) {
-    if (!account.isDirectory()) continue;
-    for (const device of fs.readdirSync(path.join(root, account.name), { withFileTypes: true })) {
-      if (!device.isDirectory()) continue;
-      const leaf = path.join(root, account.name, device.name);
-      for (const name of fs.readdirSync(leaf)) {
-        if (!POINTER.test(name)) continue;
-        known.add(name.slice('local_'.length, -'.json'.length).toLowerCase());
-        try {
-          const value = JSON.parse(fs.readFileSync(path.join(leaf, name), 'utf8'));
-          if (value.cliSessionId) known.add(String(value.cliSessionId).toLowerCase());
-        } catch { /* half-written pointer: its name is enough */ }
-      }
+  for (const { view } of views) {
+    for (const { name, facts } of view?.chats.values() || []) {
+      for (const id of [name.slice('local_'.length, -'.json'.length), facts?.cliSessionId, ...(facts?.priorCliSessionIds || [])]) if (id) known.add(String(id).toLowerCase());
     }
   }
-  return known;
-}
-
-/**
- * Writes an adopted pointer for every VS Code chat that Desktop does not list yet. A chat that was
- * imported once is remembered, so deleting it in Desktop does not bring it back.
- * @param {string} profile Desktop profile folder (the one signed in to the account that owns configDir)
- * @param {{ configDir?: string, stateDir?: string, minAgeMs?: number }} [options]
- */
-export function importVscodeChats(profile, { configDir, stateDir, minAgeMs } = {}) {
-  const transcripts = findVscodeTranscripts(configDir, { minAgeMs });
-  if (!transcripts.length) return { imported: 0 };
-  const known = knownSessionIds(profile);
   const done = loadState(stateDir, 'vscode-imported', {});
-  const leaf = sessionLeaves(profile);
+  const folders = new Set();
   let imported = 0;
-  for (const item of transcripts) {
-    if (known.has(item.cliSessionId) || done[item.cliSessionId]) continue;
-    const pointer = {
-      sessionId: `local_${item.cliSessionId}`,
-      cliSessionId: item.cliSessionId,
-      cwd: item.cwd,
-      originCwd: item.cwd,
-      createdAt: item.createdAt,
-      lastActivityAt: item.lastActivityAt,
-      model: item.model,
-      isArchived: false,
-      title: item.title,
-      permissionMode: item.permissionMode,
-      alwaysAllowedReasons: [],
-      sessionPermissionUpdates: [],
-      adoptedFromOtherSurface: true,
-      adoptedFrom: 'vscode',
-    };
-    writeFileAtomic(path.join(leaf, `${pointer.sessionId}.json`), JSON.stringify(pointer));
-    done[item.cliSessionId] = Date.now();
-    imported++;
+  for (const { id, view } of views) {
+    if (!view || !configDirs[id]) continue;
+    let folder;
+    try { folder = fs.realpathSync(path.join(configDirs[id], 'projects')); } catch { continue; } // no chats yet
+    if (folders.has(folder)) continue;
+    folders.add(folder);
+    for (const item of findVscodeTranscripts(configDirs[id], { minAgeMs, seen, skip: (chat) => known.has(chat) || !!done[chat] })) {
+      const pointer = {
+        sessionId: `local_${item.cliSessionId}`,
+        cliSessionId: item.cliSessionId,
+        cwd: item.cwd,
+        originCwd: item.cwd,
+        createdAt: item.createdAt,
+        lastActivityAt: item.lastActivityAt,
+        model: item.model,
+        isArchived: false,
+        title: item.title,
+        permissionMode: item.permissionMode,
+        alwaysAllowedReasons: [],
+        sessionPermissionUpdates: [],
+        adoptedFromOtherSurface: true,
+        adoptedFrom: 'vscode',
+      };
+      writeFileAtomic(path.join(view.leaf, `${pointer.sessionId}.json`), JSON.stringify(pointer));
+      done[item.cliSessionId] = Date.now();
+      seen?.delete(item.file);
+      imported++;
+    }
   }
   if (imported) saveState(stateDir, 'vscode-imported', done);
   return { imported };

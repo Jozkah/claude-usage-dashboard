@@ -51,13 +51,13 @@ export async function fetchTokens(days: number | 'all' = 'all', signal?: AbortSi
 const REFUSED = 'The dashboard server refused the request.';
 
 /** POST helper: checks status, parses JSON with a safe fallback, throws the server's error text. */
-async function postJson<T extends object>(url: string, fallback: string, body?: unknown): Promise<T> {
+async function postJson<T extends object>(url: string, fallback: string, body?: unknown, ms?: number): Promise<T> {
   const res = await fetchTimeout(url, {
     method: 'POST',
     // the server requires a JSON content type on every POST, with or without a body
     headers: { 'Content-Type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  });
+  }, ms);
   const result = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) throw new Error(result.error || (res.status === 403 ? REFUSED : fallback));
   return result;
@@ -110,15 +110,25 @@ export async function shareLocalChats(sourceId: string, targetId: string, target
   return `${result.alreadyShared ? 'Local chats already shared.' : 'Local chats shared.'} In ${targetName} Desktop Code, start a local session and type /resume to pick a chat.`;
 }
 
+interface DesktopSyncResult { copied: Record<string, number>; updated: Record<string, number>; sidebars: number; profiles: Record<string, { open: boolean; waiting: number }>; errors: string[] }
+
+/** Brings chats, names and groups of every Claude Desktop account up to date now, instead of within the next seconds. */
 export async function syncDesktopChats(): Promise<string> {
-  const result = await postJson<{ copied?: Record<string, number>; conflicts?: number }>('/api/chats/sync-desktop', 'Could not sync Desktop sessions.');
-  const counts = Object.entries(result.copied ?? {}).map(([name, count]) => `${count} to ${name}`).join(', ');
-  return `Synced ${counts || '0 chats'}. ${result.conflicts ?? 0} differing records left untouched. New local Code chats copy while dashboard runs. Open Desktop panes may need reopening to refresh. Earlier private thinking cannot transfer between organizations.`;
+  const r = await postJson<DesktopSyncResult>('/api/chats/sync-desktop', 'Could not sync Claude Desktop.', undefined, 120_000);
+  const total = (counts: Record<string, number>) => Object.values(counts).reduce((t, n) => t + n, 0);
+  const copied = total(r.copied);
+  const updated = total(r.updated);
+  return [
+    copied || updated || r.sidebars ? `Claude Desktop synced: ${copied} chats added, ${updated} updated.` : 'Claude Desktop was already up to date.',
+    Object.values(r.profiles).some((p) => p.open && p.waiting) ? 'Open windows show the changes after a restart.' : '',
+    r.errors.length ? `Needs attention: ${r.errors[0]}` : '',
+  ].filter(Boolean).join(' ');
 }
 
-export async function syncDesktopLabels(): Promise<string> {
-  const result = await postJson<{ titles?: number; groups?: number; assignments?: number }>('/api/chats/sync-labels', 'Could not sync Desktop names and groups.');
-  return `Synced ${result.titles ?? 0} chat names, ${result.groups ?? 0} groups, ${result.assignments ?? 0} group assignments. Reopen Claude Desktop profiles to refresh their sidebars.`;
+/** Closes and opens the Claude Desktop window of an account. Takes up to a minute or two: it first waits until the window has saved everything. */
+export async function restartDesktop(id: string, name: string): Promise<string> {
+  await postJson('/api/accounts/' + encodeURIComponent(id) + '/restart-desktop', 'Could not restart Claude Desktop.', undefined, 180_000);
+  return `Claude Desktop restarts as ${name}.`;
 }
 
 export async function syncCodeSetup(sourceId?: string, targetId?: string, targetName = 'the target account'): Promise<string> {

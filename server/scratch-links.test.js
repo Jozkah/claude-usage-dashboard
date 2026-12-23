@@ -20,10 +20,10 @@ test('a scratch folder missing for another profile is linked to the real one; ex
     fs.mkdirSync(real, { recursive: true });
     fs.writeFileSync(path.join(real, 'note.txt'), 'hi');
     const wanted = path.join(b, 'scratch-workspaces', 'u1', 'u2', 'scratch-2026-10-26-420c0a');
-    record(a, 's1', real);
-    record(b, 's1', wanted);
-    record(b, 's2', path.join(home, 'Projects', 'scratch-2026-01-01-abcdef')); // folder is gone everywhere
-    record(b, 's3', path.join(home, 'Projects', 'my-app')); // not a scratch folder: ignored
+    record(a, 'a1', real);
+    record(b, 'a1', wanted);
+    record(b, 'a2', path.join(home, 'Projects', 'scratch-2026-01-01-abcdef')); // folder is gone everywhere
+    record(b, 'a3', path.join(home, 'Projects', 'my-app')); // not a scratch folder: ignored
 
     assert.deepEqual(linkScratchWorkspaces({ a, b }, { home }), { linked: 1, created: 1 });
     assert.equal(fs.readFileSync(path.join(wanted, 'note.txt'), 'utf8'), 'hi');
@@ -42,7 +42,7 @@ test('links are never created outside the home folder', () => {
     const real = path.join(a, 'scratch-workspaces', 'u1', 'u2', 'scratch-2026-10-26-420c0a');
     fs.mkdirSync(real, { recursive: true });
     const outside = path.join(elsewhere, 'scratch-2026-10-26-420c0a');
-    record(a, 's1', outside);
+    record(a, 'a1', outside);
     assert.deepEqual(linkScratchWorkspaces({ a }, { home }), { linked: 0, created: 0 });
     assert.equal(fs.existsSync(outside), false);
   } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(elsewhere, { recursive: true, force: true }); }

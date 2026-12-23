@@ -17,6 +17,8 @@ interface Props {
   best?: boolean;
   onRemove: (a: Account) => void;
   onLogin: (a: Account) => Promise<void>;
+  onRestart: (a: Account) => void;
+  restarting?: boolean;
   onContextMenu?: (e: MouseEvent<HTMLElement>) => void;
   /** Opens the account action menu from a visible button (keyboard and touch friendly). */
   onMenu?: (anchor: HTMLElement) => void;
@@ -71,6 +73,29 @@ function Chats({ a }: { a: Account }) {
   );
 }
 
+/** Claude Desktop reads chats and groups only when it starts, so an open window falls behind. */
+function DesktopNote({ a, onRestart, restarting }: { a: Account; onRestart: (a: Account) => void; restarting: boolean }) {
+  if (!restarting && !a.desktop?.waiting) return null;
+  const { waiting = 0, working = 0, canRestart = false } = a.desktop ?? {};
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[12.5px] text-muted-fg">
+      <span className="min-w-0 flex-1">
+        {restarting ? 'Claude Desktop restarts once it has saved everything…'
+          : `Its open Claude window does not show ${waiting} change${waiting === 1 ? '' : 's'} from other accounts yet.`}
+      </span>
+      {canRestart && !restarting && (
+        <button
+          disabled={working > 0} onClick={() => onRestart(a)}
+          title={working ? `${working === 1 ? 'A chat is' : `${working} chats are`} still working in this window` : undefined}
+          className="rounded-lg border border-line bg-card px-3 py-1.5 text-xs font-semibold transition-transform active:scale-[0.96] disabled:opacity-50"
+        >
+          {working ? 'Chat still working' : 'Restart window'}
+        </button>
+      )}
+    </div>
+  );
+}
+
 const chatSummary = (a: Account) => {
   const list = a.sessions ?? [];
   const working = list.filter((s) => s.working).length;
@@ -80,7 +105,7 @@ const chatSummary = (a: Account) => {
 };
 
 /** A ruled row in the accounts ledger. Click it to see chats, extra limits and the folder. */
-export function AccountRow({ account: a, now, best = false, onRemove, onLogin, onContextMenu, onMenu, onLongPress }: Props) {
+export function AccountRow({ account: a, now, best = false, onRemove, onLogin, onRestart, restarting = false, onContextMenu, onMenu, onLongPress }: Props) {
   const [open, setOpen] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -186,6 +211,7 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
           </div>
         </div>
         {(a.sessions?.length ?? 0) > 0 && <div className="mt-4"><Chats a={a} /></div>}
+        <div className="mt-4 empty:hidden"><DesktopNote a={a} onRestart={onRestart} restarting={restarting} /></div>
       </article>
     );
   }
@@ -225,6 +251,7 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
             {bars.map(([w, l]) => <UsageBar key={w.key} w={w} label={l} account={a} now={now} />)}
           </div>
           {!week && weeklyPending && <p className="text-[12.5px] text-subtle-fg">Weekly limit: {needsLogin ? 'sign in to check it' : 'checked with the next usage update'}.</p>}
+          <DesktopNote a={a} onRestart={onRestart} restarting={restarting} />
         </div>
       </div>
       {open && (

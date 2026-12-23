@@ -2,52 +2,53 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createProfileAutoOpen } from './profile-auto-open.js';
 
-const state = (over) => ({ personal: false, work: false, third: false, work2: false, ...over });
+const state = (over) => ({ personal: null, work: null, third: null, work2: null, ...over });
+const setup = (options = {}) => {
+  const launched = [];
+  return { launched, observe: createProfileAutoOpen({ launch: (name) => launched.push(name), ...options }) };
+};
 
 test('opens Work and Work (Shared) when Personal is open and they are not', () => {
-  const launched = [];
-  const observe = createProfileAutoOpen({ launch: (name) => launched.push(name) });
-  assert.deepEqual(observe(state({ personal: true })), ['Work', 'Third']);
-  assert.deepEqual(launched, ['Work', 'Third']);
-});
-
-test('works when Personal was already open before the dashboard started', () => {
-  const launched = [];
-  const observe = createProfileAutoOpen({ launch: (name) => launched.push(name) });
-  observe(state({ personal: true }));
+  const { launched, observe } = setup();
+  assert.deepEqual(observe(state({ personal: 100 })), ['Work', 'Third']);
   assert.deepEqual(launched, ['Work', 'Third']);
 });
 
 test('does not reopen a profile the user closed while Personal stays open', () => {
-  const launched = [];
-  const observe = createProfileAutoOpen({ launch: (name) => launched.push(name) });
-  observe(state({ personal: true }));
-  observe(state({ personal: true, work: true }));
-  observe(state({ personal: true, work: false }));
-  observe(state({ personal: true, third: false }));
+  const { launched, observe } = setup();
+  observe(state({ personal: 100 }));
+  observe(state({ personal: 100, work: 101 }));
+  observe(state({ personal: 100 }));
   assert.deepEqual(launched, ['Work', 'Third']);
 });
 
 test('skips a profile that is already running', () => {
-  const launched = [];
-  const observe = createProfileAutoOpen({ launch: (name) => launched.push(name) });
-  assert.deepEqual(observe(state({ personal: true, work: true })), ['Third']);
+  const { launched, observe } = setup();
+  assert.deepEqual(observe(state({ personal: 100, work: 90 })), ['Third']);
   assert.deepEqual(launched, ['Third']);
 });
 
-test('a new Personal session opens the profiles again', () => {
-  const launched = [];
-  const observe = createProfileAutoOpen({ launch: (name) => launched.push(name) });
-  observe(state({ personal: true }));
-  observe(state({ personal: false }));
-  observe(state({ personal: true }));
+test('a new Personal session opens the profiles again, however short the break was', () => {
+  const { launched, observe } = setup();
+  observe(state({ personal: 100 }));
+  observe(state({ personal: 200 }));
   assert.deepEqual(launched, ['Work', 'Third', 'Work', 'Third']);
 });
 
+test('a dashboard restart does not open closed windows again', () => {
+  let saved = null;
+  const options = { load: () => saved, save: (value) => { saved = JSON.parse(JSON.stringify(value)); } };
+  setup(options).observe(state({ personal: 100 }));
+  const { launched, observe } = setup(options);
+  observe(state({ personal: 100 }));
+  assert.deepEqual(launched, []);
+  observe(state({ personal: 200 }));
+  assert.deepEqual(launched, ['Work', 'Third']);
+});
+
 test('does nothing while Personal is closed', () => {
-  const launched = [];
-  const observe = createProfileAutoOpen({ launch: (name) => launched.push(name) });
-  assert.deepEqual(observe(state({ personal: false })), []);
+  const { launched, observe } = setup();
+  assert.deepEqual(observe(state()), []);
   assert.deepEqual(observe(undefined), []);
   assert.deepEqual(launched, []);
 });
@@ -55,8 +56,8 @@ test('does nothing while Personal is closed', () => {
 test('a failed launch is not retried on every poll', () => {
   const launched = [];
   const observe = createProfileAutoOpen({ launch: (name) => { launched.push(name); throw new Error('boom'); } });
-  assert.throws(() => observe(state({ personal: true })), /boom/);
-  assert.throws(() => observe(state({ personal: true })), /boom/); // Third, Work already marked
-  assert.deepEqual(observe(state({ personal: true })), []);
+  assert.throws(() => observe(state({ personal: 100 })), /boom/);
+  assert.throws(() => observe(state({ personal: 100 })), /boom/); // Third, Work already marked
+  assert.deepEqual(observe(state({ personal: 100 })), []);
   assert.deepEqual(launched, ['Work', 'Third']);
 });

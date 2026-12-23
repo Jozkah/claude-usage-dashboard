@@ -27,8 +27,9 @@ import { visibleUsageWindows } from './plan-limits.js';
 import { nextUsagePollAt } from './usage-schedule.js';
 import { activeSessionState } from './session-activity.js';
 import { shareLocalChats } from './chat-sharing.js';
-import { findDesktopProfiles } from './desktop-chat-sync.js';
-import { macDesktopDataDir, openMacTerminal } from './mac-launch.js';
+import { findDesktopProfiles } from './desktop-profiles.js';
+import { openDesktop } from './desktop-window.js';
+import { openMacTerminal } from './mac-launch.js';
 import { desktopLabelSyncStatus } from './desktop-label-sync.js';
 import { syncCodeSetup } from './code-setup-sync.js';
 import { syncAllAccounts } from './account-sync.js';
@@ -74,14 +75,23 @@ const HISTORY_FILE = path.join(DATA_DIR, '.claude-usage-history.json');
 const USAGE_SNAPSHOT_FILE = path.join(DATA_DIR, '.claude-usage-latest.json');
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const CACHE_MS = 55 * 1000;
-const DESKTOP_SYNC_MS = 10 * 1000;
 const DESKTOP_AUTO_SYNC = ['win32', 'darwin'].includes(process.platform) && !MOCK && !ACCOUNTS_DIR && process.env.DESKTOP_AUTO_SYNC !== '0';
-let desktopSyncStatus = { enabled: DESKTOP_AUTO_SYNC, lastRun: null, lastError: null, copied: {}, deleted: 0, repaired: 0, branchesAligned: 0 };
-let labelSyncStatus = { enabled: DESKTOP_AUTO_SYNC, lastRun: null, lastError: null, waiting: false, skippedScopes: [] };
+/** What the Desktop sync last reported; see createDesktopSync().
+ * @type {{ lastRun: number | null, lastError: string | null, profiles: Record<string, { open: boolean, waiting: number, working: number }> }} */
+let desktopSyncStatus = { lastRun: null, lastError: null, profiles: {} };
 
-// Desktop sync runs on a worker thread (server/desktop-sync-worker.js). These ask it to act now and wait for the answer.
-const NO_DESKTOP_SYNC = { ok: false, status: 503, error: 'Desktop sync is not running.' };
-let askDesktopSync = async (_type) => NO_DESKTOP_SYNC;
+// Desktop sync runs on a worker thread (server/desktop-sync-worker.js). This asks it to act now and waits for the answer.
+/** @typedef {{ ok: boolean, result?: any, error?: string }} DesktopReply */
+/** @type {DesktopReply} */
+const NO_DESKTOP_SYNC = { ok: false, error: 'Desktop sync is not running. It starts again within half a minute.' };
+/** @type {(type: 'sync' | 'restart', data?: object) => Promise<DesktopReply>} */
+let askDesktopSync = async () => NO_DESKTOP_SYNC;
+
+/** The id of the Claude Desktop profile that goes with an account ('personal', 'work', ...), or null. */
+function desktopIdOf(account) {
+  const profile = isClaudeAccount(account) ? desktopProfileFor(expandHome(account.configDir), os.homedir()) : null;
+  return profile && (profile.kind === 'personal' ? 'personal' : profile.name.toLowerCase());
+}
 
 let claudeProcesses = { at: 0, value: [], pending: null };
 function claudeProcessTree() {
@@ -105,6 +115,17 @@ function claudeProcessTree() {
       });
   });
   return claudeProcesses.pending;
+}
+
+/** Opens a terminal window that runs `command` with the folder of an account. */
+async function openTerminal(command, configDir, provider) {
+  const variable = provider ? provider.env : 'CLAUDE_CONFIG_DIR';
+  const child = process.platform === 'darwin'
+    ? openMacTerminal(command, configDir, variable || 'CLAUDE_CONFIG_DIR')
+    : spawn('cmd.exe', ['/k', command], { env: loginEnv({ ...process.env, ...(variable ? { [variable]: configDir } : {}) }),
+      cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide: false });
+  await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  child.unref();
 }
 
 const loginStartedAt = new Map(); // accountId -> ms of last sign-in launch
@@ -590,6 +611,13 @@ function serveStatic(req, res, pathname) {
   }, req.method);
 }
 
+const MOCK_WINDOWS = { work: { open: true, waiting: 12, working: 0 } };
+/** The open Claude Desktop window of an account, for its row in the dashboard. */
+function desktopWindow(account) {
+  const window = (MOCK ? MOCK_WINDOWS : desktopSyncStatus.profiles)[desktopIdOf(account)];
+  return window?.open ? { desktop: { waiting: window.waiting, working: window.working, canRestart: process.platform === 'win32' } } : {};
+}
+
 async function handler(req, res) {
   try {
     if (!hostOk(req)) {
@@ -612,10 +640,8 @@ async function handler(req, res) {
         try { profiles = findDesktopProfiles(); } catch { /* Desktop not installed */ }
       }
       const pausedFor = (account) => {
-        if (account.provider) return new Map();
-        const folder = path.basename(expandHome(account.configDir)).toLowerCase();
-        const profileId = folder === '.claude' ? 'personal' : folder.replace(/^\.claude-/, '');
-        return profiles[profileId] ? readDesktopLimits(profiles[profileId]) : new Map();
+        const profile = profiles[desktopIdOf(account)];
+        return profile ? readDesktopLimits(profile) : new Map();
       };
       let sessionLists = MOCK ? [] : await Promise.all(accounts.map((account) => safeSessions(account, pausedFor(account))));
       if (process.platform === 'win32' && !MOCK && sessionLists.some((list) => list.some((session) => session.pid))) {
@@ -627,6 +653,7 @@ async function handler(req, res) {
       sessionLists = sessionLists.map((list) => list.map(({ pid, ...session }) => session));
       const list = statuses.map((v, i) => ({ ...v, plan: /^Team$/i.test(v.plan || '') ? `Team (${accounts[i].seatTier ? cap(accounts[i].seatTier) : 'seat unknown'})` : displayPlanName(v.plan),
         seatTier: accounts[i].seatTier || null, name: accounts[i].name, configDir: accounts[i].configDir, ...(accounts[i].provider ? { provider: accounts[i].provider } : {}),
+        ...desktopWindow(accounts[i]),
         sessions: MOCK ? [] : sessionLists[i] }));
       return sendJson(res, 200, { serverTime: Date.now(), mock: MOCK, accounts: list });
     }
@@ -726,19 +753,7 @@ async function handler(req, res) {
       try {
         const cliProv = isCliProvider(account.provider) ? CLI_PROVIDERS[account.provider] : null;
         if (cliProv && !cliProv.login) { loginStartedAt.delete(id); return sendJson(res, 400, { error: `${cliProv.label} has no sign-in window. Set its API key in the dashboard server's environment instead.` }); }
-        const command = cliProv ? cliProv.login : 'claude auth login';
-        const child = process.platform === 'darwin'
-          ? openMacTerminal(command, configDir, cliProv?.env || 'CLAUDE_CONFIG_DIR')
-          : spawn('cmd.exe', ['/k', command], {
-            env: loginEnv({ ...process.env, ...(cliProv?.env ? { [cliProv.env]: configDir } : cliProv ? {} : { CLAUDE_CONFIG_DIR: configDir }) }),
-            detached: true, stdio: 'ignore', windowsHide: false,
-          });
-        await new Promise((resolve, reject) => {
-          child.once('spawn', resolve);
-          child.once('error', reject);
-        });
-        child.on('error', (error) => console.error('Sign-in process error:', error));
-        child.unref();
+        await openTerminal(cliProv ? cliProv.login : 'claude auth login', configDir, cliProv);
         return sendJson(res, 200, { ok: true });
       } catch (error) {
         loginStartedAt.delete(id);
@@ -766,19 +781,12 @@ async function handler(req, res) {
     if (req.method === 'POST' && url.pathname === '/api/chats/sync-desktop') {
       if (MOCK || ACCOUNTS_DIR) return sendJson(res, 400, { error: 'Desktop chat sync requires a direct installation.' });
       if (blocked(req, res)) return;
-      const reply = await askDesktopSync('syncDesktop');
-      return reply.ok ? sendJson(res, 200, reply.result) : sendJson(res, reply.status, { error: reply.error });
+      const reply = await askDesktopSync('sync');
+      return reply.ok ? sendJson(res, 200, reply.result) : sendJson(res, 409, { error: reply.error });
     }
 
     if (req.method === 'GET' && url.pathname === '/api/chats/sync-status') {
-      return sendJson(res, 200, { ...desktopSyncStatus, accounts: accountSyncStatus, labels: { ...labelSyncStatus, ...(await desktopLabelSyncStatus()) } });
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/chats/sync-labels') {
-      if (MOCK || ACCOUNTS_DIR) return sendJson(res, 400, { error: 'Desktop label sync requires a direct installation.' });
-      if (blocked(req, res)) return;
-      const reply = await askDesktopSync('syncLabels');
-      return reply.ok ? sendJson(res, 200, reply.result) : sendJson(res, reply.status, { error: reply.error });
+      return sendJson(res, 200, { enabled: DESKTOP_AUTO_SYNC, ...desktopSyncStatus, accounts: accountSyncStatus, sidebar: await desktopLabelSyncStatus() });
     }
 
     if (req.method === 'POST' && url.pathname === '/api/code-setup/sync') {
@@ -826,44 +834,28 @@ async function handler(req, res) {
       const cliProv = isCliProvider(account.provider) ? CLI_PROVIDERS[account.provider] : null;
       if (cliProv && !cliProv.command) return sendJson(res, 400, { error: `${cliProv.label} cannot be opened from here.` });
       if (cliProv && body.kind === 'desktop') return sendJson(res, 400, { error: `${cliProv.label} has no separate Desktop profile here. Use Open ${cliProv.label}.` });
-      const env = { ...process.env, ...(cliProv?.env ? { [cliProv.env]: configDir } : cliProv ? {} : { CLAUDE_CONFIG_DIR: configDir }) };
-      /** @type {[string, string[], import('node:child_process').SpawnOptions]} */
-      let launch;
-      if (body.kind === 'code') {
-        if (process.platform === 'darwin') {
-          const child = openMacTerminal(cliProv ? cliProv.command : 'claude', configDir, cliProv?.env || 'CLAUDE_CONFIG_DIR');
-          await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-          child.unref();
-          openStartedAt.set(key, Date.now());
-          return sendJson(res, 200, { ok: true });
-        }
-        launch = ['cmd.exe', ['/k', cliProv ? cliProv.command : 'claude'], { env, cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide: false }];
-      } else {
-        const profile = desktopProfileFor(configDir, os.homedir());
-        if (!profile) return sendJson(res, 400, { error: 'Claude Desktop profiles exist for ~/.claude and ~/.claude-<name> folders only.' });
-        const common = ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass'];
-        /** @type {import('node:child_process').SpawnOptions} */
-        const hidden = { env, detached: true, stdio: 'ignore', windowsHide: true };
-        launch = process.platform === 'darwin'
-          ? ['open', ['-n', '-a', 'Claude', '--args', `--user-data-dir=${macDesktopDataDir(profile)}`],
-            { env, detached: true, stdio: 'ignore' }]
-          : profile.kind === 'personal'
-          ? ['powershell.exe', [...common, '-Command',
-            "$p = Get-AppxPackage -Name Claude | Select-Object -First 1; if (-not $p) { exit 1 }; Start-Process ('shell:AppsFolder\\' + $p.PackageFamilyName + '!Claude')"], hidden]
-          : ['powershell.exe', [...common, '-File', path.join(__dirname, '..', 'scripts', 'launch-profile.ps1'), '-Name', profile.name], hidden];
-      }
+      const profile = body.kind === 'desktop' ? desktopProfileFor(configDir, os.homedir()) : null;
+      if (body.kind === 'desktop' && !profile) return sendJson(res, 400, { error: 'Claude Desktop profiles exist for ~/.claude and ~/.claude-<name> folders only.' });
       openStartedAt.set(key, Date.now());
       try {
-        const child = spawn(launch[0], launch[1], launch[2]);
-        await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-        child.on('error', (error) => console.error('Open Claude error:', error));
-        child.unref();
+        if (profile) await openDesktop(profile);
+        else await openTerminal(cliProv?.command || 'claude', configDir, cliProv);
         return sendJson(res, 200, { ok: true });
       } catch (error) {
         openStartedAt.delete(key);
         console.error('Could not open Claude:', error);
         return sendJson(res, 500, { error: 'Could not open Claude: ' + error.message });
       }
+    }
+
+    if (req.method === 'POST' && /^\/api\/accounts\/[^/]+\/restart-desktop$/.test(url.pathname)) {
+      if (MOCK || ACCOUNTS_DIR) return sendJson(res, 400, { error: 'Restarting Claude Desktop requires a direct installation.' });
+      if (blocked(req, res)) return;
+      const id = decodeId(url.pathname.split('/')[3]);
+      const account = loadAccounts().find((candidate) => candidate.id === id);
+      if (!account) return sendJson(res, 404, { error: 'Account not found.' });
+      const reply = await askDesktopSync('restart', { profile: desktopIdOf(account) });
+      return reply.ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 409, { error: reply.error });
     }
 
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/accounts/')) {
@@ -931,7 +923,6 @@ function startTokenScan() {
 
 // Desktop sync lives in server/desktop-sync-worker.js. This starts that worker and keeps the status it publishes.
 const DESKTOP_SYNC_WORKER = fileURLToPath(new URL('./desktop-sync-worker.js', import.meta.url));
-const LABEL_CHECK_MS = 30 * 1000;
 
 function startDesktopSync({ auto }) {
   let worker = null;
@@ -940,13 +931,13 @@ function startDesktopSync({ auto }) {
   let nextId = 1;
   const waiting = new Map();
   const finishWaiting = () => { for (const done of waiting.values()) done(NO_DESKTOP_SYNC); waiting.clear(); };
-  const spawn = () => {
-    const current = new Worker(DESKTOP_SYNC_WORKER, { workerData: { auto, DESKTOP_SYNC_MS, LABEL_CHECK_MS } });
+  const spawnWorker = () => {
+    const current = new Worker(DESKTOP_SYNC_WORKER, { workerData: { auto } });
     worker = current;
     current.unref(); // the server's own lifetime decides when to stop; the worker must not keep the process alive
     current.on('message', (msg) => {
-      if (msg.type === 'status') { desktopSyncStatus = msg.desktop; labelSyncStatus = msg.labels; }
-      else if (msg.type === 'reply' && waiting.has(msg.id)) { const done = waiting.get(msg.id); waiting.delete(msg.id); done(msg); }
+      if (msg.type === 'status') desktopSyncStatus = msg.status;
+      else if (waiting.has(msg.id)) { const done = waiting.get(msg.id); waiting.delete(msg.id); done(msg); }
     });
     current.on('error', (error) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -956,20 +947,20 @@ function startDesktopSync({ auto }) {
     current.on('exit', () => {
       if (worker === current) worker = null;
       finishWaiting();
-      if (!stopped) retry = setTimeout(spawn, 30 * 1000);
+      if (!stopped) retry = setTimeout(spawnWorker, 30 * 1000);
     });
   };
-  askDesktopSync = (type) => new Promise((resolve) => {
+  askDesktopSync = (type, data) => new Promise((resolve) => {
     if (!worker) return resolve(NO_DESKTOP_SYNC);
     const id = nextId++;
     waiting.set(id, resolve);
-    worker.postMessage({ type, id });
+    worker.postMessage({ type, id, data });
   });
-  spawn();
+  spawnWorker();
   return () => {
     stopped = true;
     clearTimeout(retry);
-    askDesktopSync = async (_type) => NO_DESKTOP_SYNC;
+    askDesktopSync = async () => NO_DESKTOP_SYNC;
     finishWaiting();
     worker?.terminate();
   };

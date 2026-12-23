@@ -116,13 +116,17 @@ export function moveToTrash(file, label, { stateDir, keep = 200 } = {}) {
 
 // The data is flushed before the rename. Without that a power cut or blue screen shortly afterwards leaves
 // the new name pointing at a file full of NUL bytes, and the old content is gone.
-export function writeFileAtomic(file, content) {
+// `stillValid` is asked at the last moment; when it says no, the file stays as it is and the result is false.
+/** @param {string} file @param {string | Uint8Array} content @param {{ stillValid?: () => boolean }} [options] */
+export function writeFileAtomic(file, content, { stillValid } = {}) {
   const temp = `${file}.sync-${crypto.randomUUID()}.tmp`;
   try {
     const fd = fs.openSync(temp, 'wx');
     try { fs.writeFileSync(fd, content); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
+    if (stillValid && !stillValid()) return false;
     fs.renameSync(temp, file);
+    return true;
   } finally { fs.rmSync(temp, { force: true }); }
 }
 
@@ -138,4 +142,31 @@ export function saveState(stateDir, name, value) {
     writeFileAtomic(path.join(dir, `${name}.json`), JSON.stringify(value));
     return true;
   } catch { return false; }
+}
+
+const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const isRunning = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; } };
+
+/**
+ * Runs `work` while no other process syncs: the launcher prepares an account in its own process, next to the dashboard.
+ * A lock left behind by a process that ended does not count.
+ * @template T @param {string | undefined} stateDir @param {() => Promise<T>} work @param {{ waitMs?: number, staleMs?: number }} [options]
+ */
+export async function withSyncLock(stateDir, work, { waitMs = 60_000, staleMs = 5 * 60_000 } = {}) {
+  const file = path.join(stateDir || defaultStateDir(), 'sync.lock');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try { fs.writeFileSync(file, String(process.pid), { flag: 'wx' }); break; }
+    catch (error) {
+      if (error.code !== 'EEXIST' && error.code !== 'EPERM') throw error; // EPERM: it is being removed right now
+      const stat = fs.statSync(file, { throwIfNoEntry: false });
+      let owner = 0;
+      try { owner = Number(fs.readFileSync(file, 'utf8')); } catch { /* gone or not finished */ }
+      if (stat && (Date.now() - stat.mtimeMs > staleMs || (owner && !isRunning(owner)))) fs.rmSync(file, { force: true });
+      else if (Date.now() > deadline) throw new Error('Another sync is still running.');
+      else await pause(100);
+    }
+  }
+  try { return await work(); } finally { fs.rmSync(file, { force: true }); }
 }
