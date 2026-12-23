@@ -2,13 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createChatIndex, findDesktopProfiles } from './desktop-profiles.js';
-import { desktopStartTimes } from './desktop-running.js';
+import { desktopStartTimes, desktopStartedAt } from './desktop-running.js';
 import { syncDesktopChats } from './desktop-chat-sync.js';
 import { syncDesktopSidebars } from './desktop-label-sync.js';
 import { importVscodeChats } from './vscode-chat-import.js';
 import { linkScratchWorkspaces } from './scratch-links.js';
 import { backupsDir, pruneOldChatBackups, withSyncLock } from './sync-support.js';
 import { createWorktreeLogs } from './worktree-logs.js';
+import { repairWorktreeList } from './chat-place.js';
 
 /** The Claude Code folder of a Desktop profile. */
 export const configDirOf = (id, home = os.homedir()) => path.join(home, id === 'personal' ? '.claude' : `.claude-${id}`);
@@ -57,9 +58,15 @@ export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles 
     const errors = [];
     const configDirs = Object.fromEntries(ids.map((id) => [id, configDirOf(id, home)]));
     const { imported } = importVscodeChats(profiles, { configDirs, index, stateDir, seen: transcripts });
-    const chats = syncDesktopChats(profiles, { index, startedAt, settleMs, stateDir, errors });
-    const known = ids.flatMap((id) => [...index.read(profiles[id])?.chats.values() || []].map(({ facts }) => facts));
-    worktreeLogs.follow(known, Object.values(configDirs).map((folder) => path.join(folder, 'projects')));
+    const logFolders = Object.values(configDirs).map((folder) => path.join(folder, 'projects'));
+    const chats = syncDesktopChats(profiles, { index, startedAt, settleMs, stateDir, logFolders, errors });
+    const known = Object.fromEntries(ids.map((id) => [id, [...index.read(profiles[id])?.chats.values() || []].flatMap(({ facts }) => facts || [])]));
+    let worktrees = 0;
+    for (const id of ids.filter((id) => startedAt[id] === null)) {
+      try { worktrees += repairWorktreeList(profiles[id], known[id], { stateDir, stillClosed: () => process.platform === 'darwin' || desktopStartedAt(profiles[id]) === null }); }
+      catch (error) { errors.push({ file: profiles[id], error: error instanceof Error ? error.message : String(error) }); }
+    }
+    worktreeLogs.follow(Object.values(known).flat(), logFolders);
     const scratch = process.platform === 'win32' ? linkScratchWorkspaces(profiles, { home, index }) : { linked: 0, created: 0 };
     const sidebar = ids.length > 1
       ? await syncDesktopSidebars(profiles, { index, targets: ids.filter((id) => startedAt[id] === null), stateDir, errors }) : null;
@@ -77,7 +84,7 @@ export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles 
     setError(errors.length ? [...new Set(errors.map(({ file, error }) => `${error} (${file})`))].slice(0, 3).join(' | ') : null);
 
     const notes = { imported, copied: chats.copied, updated: chats.updated, deleted: chats.deleted, branches: chats.branches,
-      'scratch folders': scratch.linked + scratch.created, sidebars: sidebar?.updated || 0 };
+      'worktree entries': worktrees, 'scratch folders': scratch.linked + scratch.created, sidebars: sidebar?.updated || 0 };
     const news = Object.entries(notes).map(([name, value]) => [name, typeof value === 'object' ? Object.entries(value).filter(([, n]) => n).map(([id, n]) => `${id} ${n}`).join(', ') : value]);
     if (news.some(([, value]) => value)) log.log(`Desktop sync: ${news.filter(([, value]) => value).map(([name, value]) => `${name} ${value}`).join('; ')}`);
     return { imported, copied: chats.copied, updated: chats.updated, deleted: chats.deleted, branches: chats.branches,

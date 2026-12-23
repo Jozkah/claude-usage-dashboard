@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createBackup, loadState, moveToTrash, saveState, writeFileAtomic } from './sync-support.js';
 import { createChatIndex } from './desktop-profiles.js';
+import { PLACE, cached, createPlaces } from './chat-place.js';
 
 /*
  * Keeps the chats of all Claude Desktop accounts the same.
@@ -23,8 +24,6 @@ const OWN = /^(?:remoteMcpServersConfig|enabledMcpTools|connectorKeyHolders|conn
 const RUNNING = new Set(['turnOpenAt', 'turnOpenFor', 'interruptedByQuitAt', 'interruptedByQuitFor', 'interruptedByAppCrash',
   'interruptedUnseenResume', 'interruptedAgentsOnly', 'interruptedAtPermissionsCard', 'quitCutOthersTurn', 'stoppedLoopsEndAt',
   'leftRunning', 'queuedSideSessionNotes', 'sideSessionReportOwed']);
-const PLACE = ['cwd', 'originCwd', 'worktreePath', 'worktreeName', 'branch', 'sourceBranch'];
-const IN_WORKTREE = /^(.+?)[\\/]\.claude[\\/]worktrees[\\/]([^\\/]+)$/;
 
 // What the person decides about a chat, apart from talking in it. `time` is the field that says when, if Desktop keeps one.
 const CHOICES = {
@@ -70,33 +69,6 @@ function newDecision(kind, copies, agreed, rememberedBy) {
   return best;
 }
 
-// Reads the checked-out branch straight from .git/HEAD (no git process, no event loop blocking).
-// Follows the `gitdir:` pointer of linked worktrees. Returns null for detached HEAD or non-repos.
-export function checkedOutBranch(worktreePath) {
-  if (!worktreePath || !fs.existsSync(worktreePath)) return null;
-  try {
-    let directory = path.resolve(worktreePath);
-    for (;;) {
-      const dotGit = path.join(directory, '.git');
-      const stat = fs.statSync(dotGit, { throwIfNoEntry: false });
-      if (stat) {
-        let gitDir = dotGit;
-        if (stat.isFile()) {
-          const match = fs.readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+?)\s*$/m);
-          if (!match) return null;
-          gitDir = path.resolve(directory, match[1]);
-        }
-        const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-        const ref = head.match(/^ref:\s*refs\/heads\/(.+)$/);
-        return ref ? ref[1].trim() : null;
-      }
-      const parent = path.dirname(directory);
-      if (parent === directory) return null;
-      directory = parent;
-    }
-  } catch { return null; }
-}
-
 /** When the person deleted a chat, from the marker Desktop leaves behind. */
 function deletionTime(marker) {
   try { return Number(fs.readFileSync(marker, 'utf8')) || 0; } catch { return 0; }
@@ -106,12 +78,12 @@ function deletionTime(marker) {
  * One round over all accounts. Costs a directory listing when nothing changed.
  * @param {Record<string, string>} profiles id -> Desktop profile folder; the first one wins when nothing else decides
  * @param {{ index?: ReturnType<typeof createChatIndex>, startedAt?: Record<string, number | null>, targets?: string[],
- *   settleMs?: number, stateDir?: string, now?: () => number, errors?: { file: string, error: string }[] }} [options]
+ *   settleMs?: number, stateDir?: string, logFolders?: string[], now?: () => number, errors?: { file: string, error: string }[] }} [options]
  *   `startedAt`: when each open window was started, null for closed ones. `targets`: only write into these accounts.
  *   `settleMs`: leave records alone that were written more recently than this by an open window, or by us for a running chat.
  */
 export function syncDesktopChats(profiles, { index = createChatIndex(), startedAt = {}, targets = Object.keys(profiles),
-  settleMs = 60_000, stateDir, now = Date.now, errors = [] } = {}) {
+  settleMs = 60_000, stateDir, logFolders, now = Date.now, errors = [] } = {}) {
   const time = now();
   const zero = () => Object.fromEntries(Object.keys(profiles).map((id) => [id, 0]));
   const result = { copied: zero(), updated: zero(), deleted: 0, branches: 0, waiting: /** @type {Record<string, number>} */ ({}) };
@@ -152,23 +124,7 @@ export function syncDesktopChats(profiles, { index = createChatIndex(), startedA
     }
   }
 
-  const cached = (read) => { const map = new Map(); return (key) => { if (!map.has(key)) map.set(key, read(key)); return map.get(key); }; };
-  const folderExists = cached((folder) => fs.existsSync(folder));
-  const branchIn = cached(checkedOutBranch);
-  const headOf = (record) => record.worktreePath && record.branch ? branchIn(record.worktreePath) : null;
-  // How well a chat opens: its folder is there, Desktop knows the worktree to rebuild, or neither.
-  const placeRank = (facts) => !facts.cwd ? 0 : folderExists(facts.cwd) ? 2 : facts.worktreePath ? 1 : 0;
-
-  /**
-   * A chat that was started inside a worktree, for example by the chat of that worktree, does not know its project. When the
-   * worktree is gone, Desktop refuses to go on with it. With these fields it makes a new worktree, or uses the project folder.
-   * @param {Record<string, any>} facts
-   */
-  const lostProject = ({ cwd, originCwd, worktreePath, branch }) => {
-    if (!cwd || cwd !== originCwd || worktreePath || branch) return null;
-    const [, project, name] = IN_WORKTREE.exec(cwd) || [];
-    return project && !folderExists(cwd) && folderExists(project) ? { originCwd: project, worktreePath: cwd, worktreeName: name, branch: `claude/${name}` } : null;
-  };
+  const places = new Map([...views].map(([id, view]) => [id, createPlaces([...view.chats.values()].flatMap(({ facts }) => facts || []), { logFolders })]));
 
   const syncChat = (name) => {
     const uuid = name.slice('local_'.length, -'.json'.length).toLowerCase();
@@ -223,20 +179,22 @@ export function syncDesktopChats(profiles, { index = createChatIndex(), startedA
     // Accounts that know the same turns can still disagree about the folder, for example after a worktree was cleaned up.
     const current = copies.filter((copy) => !isBehind(copy));
     const samePlace = current.every(({ facts }) => facts.cwd === newest.facts.cwd && facts.worktreePath === newest.facts.worktreePath);
-    const place = samePlace ? newest : current.reduce((best, copy) => placeRank(copy.facts) > placeRank(best.facts) ? copy : best, newest);
-    const badPlace = (facts) => !samePlace && placeRank(facts) < placeRank(place.facts);
+    const { rank } = /** @type {ReturnType<typeof createPlaces>} */ (places.get(newest.id));
+    const place = samePlace ? newest : current.reduce((best, copy) => rank(copy.facts) > rank(best.facts) ? copy : best, newest);
+    const badPlace = (facts) => !samePlace && rank(facts) < rank(place.facts);
     const focus = Math.max(0, ...copies.map((copy) => Number(copy.facts.lastFocusedAt) || 0));
     const newestRecord = cached(() => portable(readRecord(newest.file)));
 
     /** The record for one account: `own` is what it has now, null when it has none or cannot read it. */
-    const compose = (own, behind) => {
+    const compose = (own, behind, { repair, head }) => {
       const next = own && !behind ? { ...own } : { ...newestRecord(name) };
       if (own && behind) for (const [field, value] of Object.entries(own)) if (OWN.test(field)) next[field] = value;
       for (const kind of KINDS) if (agreed[kind]) put(next, CHOICES[kind].fields, agreed[kind]);
       if (badPlace(next)) put(next, PLACE, place.facts);
-      Object.assign(next, lostProject(next));
-      const head = headOf(next);
-      if (head) next.branch = head;
+      const branch = head(next);
+      if (branch && branch !== next.branch) put(next, ['branch', 'lastWorktreeBranch'], { branch });
+      const repaired = repair(next);
+      if (repaired) put(next, PLACE, repaired);
       if (focus) next.lastFocusedAt = focus;
       return next;
     };
@@ -274,29 +232,30 @@ export function syncDesktopChats(profiles, { index = createChatIndex(), startedA
 
     for (const id of targets) {
       const view = views.get(id);
+      const spots = places.get(id);
       const started = startedAt[id];
-      if (!view || (started && time - started < LOADING_MS)) continue;
+      if (!view || !spots || (started && time - started < LOADING_MS)) continue;
       const chat = view.chats.get(name);
       const file = chat?.file || path.join(view.leaf, name);
       try {
         if (!chat) {
           if (!hasConversation(newest.facts) || newest.facts.sessionId !== name.slice(0, -'.json'.length) || view.deleted.has(uuid) || listed(view, newest.facts)) continue;
-          write(id, file, null, compose(null, true));
+          write(id, file, null, compose(null, true, spots));
         } else if (chat.damaged) {
           if (!hasConversation(newest.facts) || time - chat.mtimeMs < DAMAGED_MS) continue;
           createBackup(file, 'damaged', { stateDir });
-          write(id, file, chat, compose(null, true));
+          write(id, file, chat, compose(null, true, spots));
         } else if (chat.facts) {
           const copy = { id, ...chat, facts: chat.facts };
           const behind = isBehind(copy);
           const choices = outdated(copy.facts);
-          const head = started ? null : headOf(copy.facts);
-          const lost = !!lostProject(copy.facts);
+          const head = started ? null : spots.head(copy.facts);
+          const lost = !!spots.repair(copy.facts);
           if (!behind && !choices.length && !lost && !badPlace(copy.facts) && (!head || head === copy.facts.branch)) continue;
           if (time - copy.mtimeMs < settleMs && (started || !choices.length)) continue;
           if (behind) keepTranscript(copy);
           const own = readRecord(file);
-          const next = compose(own, behind);
+          const next = compose(own, behind, spots);
           if (JSON.stringify(next) === JSON.stringify(own)) continue;
           // Progress in the same conversation replaces nothing worth keeping; anything else can be looked up later.
           const turnsLost = Number(copy.facts.completedTurns) > Number(newest.facts.completedTurns);

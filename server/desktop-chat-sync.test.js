@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { listBackups, saveState } from './sync-support.js';
-import { syncDesktopChats, checkedOutBranch } from './desktop-chat-sync.js';
+import { syncDesktopChats } from './desktop-chat-sync.js';
 
 const MINUTE = 60_000;
 const CLI = { a: '0a000000-0000-4000-8000-00000000000a', b: '0b000000-0000-4000-8000-00000000000b', c: '0c000000-0000-4000-8000-00000000000c' };
@@ -493,17 +493,38 @@ scenario('a copy whose folder is gone takes the folder of a copy that still open
 scenario('a chat started inside a worktree that is gone learns its project, so that Desktop can go on with it', (w) => {
   const project = path.join(w.root, 'project');
   const tree = (name) => path.join(project, '.claude', 'worktrees', name);
-  fs.mkdirSync(tree('bold-pike-0a1b2c'), { recursive: true });
+  fs.mkdirSync(path.join(tree('bold-pike-0a1b2c'), '.git'), { recursive: true });
+  fs.writeFileSync(path.join(tree('bold-pike-0a1b2c'), '.git', 'HEAD'), 'ref: refs/heads/main\n');
   const places = { [CHAT]: tree('calm-euler-0a1b2c'), [CLI.b]: tree('bold-pike-0a1b2c'), [CLI.c]: path.join(w.root, 'moved', '.claude', 'worktrees', 'calm-euler-0a1b2c') };
   for (const id of ['personal', 'work']) for (const [chat, cwd] of Object.entries(places)) w.save(id, turns(1, 0, { cwd, originCwd: cwd, cliSessionId: chat }), chat);
   w.clock = 5;
   assert.deepEqual(w.sync().updated, { personal: 1, work: 1 });
   const { cwd, originCwd, worktreePath, worktreeName, branch } = w.read('work');
   assert.deepEqual({ cwd, originCwd, worktreePath, worktreeName, branch },
-    { cwd: places[CHAT], originCwd: project, worktreePath: places[CHAT], worktreeName: 'calm-euler-0a1b2c', branch: 'claude/calm-euler-0a1b2c' });
+    { cwd: places[CHAT], originCwd: project, worktreePath: places[CHAT], worktreeName: 'calm-euler-0a1b2c', branch: 'claude/calm-euler-0a1b2c-11111111' });
   assert.equal(listBackups(w.file('work'), 'sync', w).length, 1);
   w.clock = 10;
   assert.deepEqual(w.sync().updated, { personal: 0, work: 0 });
+}, ['personal', 'work']);
+
+scenario('a chat with the branch of the project gets its own back in every account, and keeps it', (w) => {
+  const project = path.join(w.root, 'project');
+  const cwd = path.join(project, '.claude', 'worktrees', 'calm-euler-0a1b2c');
+  const logFolders = [path.join(w.root, 'logs')];
+  const log = path.join(logFolders[0], cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${CLI.a}.jsonl`);
+  for (const folder of [cwd, path.join(project, '.git'), path.dirname(log)]) fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(project, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  fs.writeFileSync(log, `${JSON.stringify({ cwd, gitBranch: 'feature/x' })}\n`);
+  const place = { cwd, originCwd: project, worktreePath: cwd, worktreeName: 'calm-euler-0a1b2c' };
+  w.save('personal', turns(1, 0, { ...place, branch: 'main' }));
+  w.save('work', turns(1, 0, { ...place, branch: 'feature/x' }));
+  w.open.personal = -10;
+  w.clock = 5;
+  assert.deepEqual(w.sync({ logFolders }).updated, { personal: 1, work: 0 });
+  assert.deepEqual([w.read('personal').branch, w.read('work').branch], ['feature/x', 'feature/x']);
+  assert.equal(JSON.parse(fs.readFileSync(listBackups(w.file('personal'), 'sync', w)[0], 'utf8')).branch, 'main');
+  w.clock = 10;
+  assert.deepEqual(w.sync({ logFolders }).updated, { personal: 0, work: 0 });
 }, ['personal', 'work']);
 
 scenario('every folder of the signed-in accounts takes part, folders of former accounts do not', (w) => {
@@ -528,22 +549,4 @@ scenario('an account nobody signed in to yet does not stop the others', (w) => {
   w.clock = 5;
   const third = syncDesktopChats(w.profiles, { stateDir: w.stateDir, now: () => w.at(5) });
   assert.equal(third.copied.third, 1);
-});
-
-test('reads the checked-out branch without git, including linked worktrees', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-desktop-head-'));
-  try {
-    const main = path.join(root, 'main');
-    fs.mkdirSync(path.join(main, '.git', 'worktrees', 'wt'), { recursive: true });
-    fs.writeFileSync(path.join(main, '.git', 'HEAD'), 'ref: refs/heads/main\n');
-    fs.writeFileSync(path.join(main, '.git', 'worktrees', 'wt', 'HEAD'), 'ref: refs/heads/feature/x\n');
-    const linked = path.join(root, 'linked', 'sub');
-    fs.mkdirSync(linked, { recursive: true });
-    fs.writeFileSync(path.join(root, 'linked', '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'wt')}\n`);
-    assert.equal(checkedOutBranch(main), 'main');
-    assert.equal(checkedOutBranch(linked), 'feature/x');
-    fs.writeFileSync(path.join(main, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
-    assert.equal(checkedOutBranch(main), null);
-    assert.equal(checkedOutBranch(path.join(root, 'missing')), null);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

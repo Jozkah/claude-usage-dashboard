@@ -58,7 +58,7 @@ function pickActive(leaves, accountIds) {
 // What the sync needs to know about a chat. The whole record is about 300 KB, nearly all of it connector lists.
 const FACTS = ['sessionId', 'cliSessionId', 'priorCliSessionIds', 'lastActivityAt', 'lastTurnEdgeAt', 'latestUserFrameAt',
   'completedTurns', 'lastFocusedAt', 'turnOpenAt', 'title', 'titleSource', 'titleSetAtMs', 'previousTitles', 'isArchived',
-  'archiveSetAtMs', 'archivedInTerminalAtMs', 'autoArchiveExempt', 'isStarred', 'cwd', 'originCwd', 'worktreePath', 'worktreeName', 'branch', 'sourceBranch',
+  'archiveSetAtMs', 'archivedInTerminalAtMs', 'autoArchiveExempt', 'isStarred', 'cwd', 'originCwd', 'worktreePath', 'worktreeName', 'branch', 'sourceBranch', 'lastWorktreeBranch',
   'adoptedFrom', 'adoptedFromOtherSurface'];
 
 /**

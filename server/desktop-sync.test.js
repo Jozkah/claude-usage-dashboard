@@ -124,3 +124,14 @@ test('a chat whose worktree has to be made anew keeps its conversation in an acc
   w.desktop.prepareLogs();
   assert.ok(fs.existsSync(path.join(logs, worktree.replace(/[^a-zA-Z0-9]/g, '-'))));
 }));
+
+test('a round cleans the worktree list of closed windows only', () => withDesktop(['personal', 'work'], async (w) => {
+  const emptied = path.join(w.home, 'project', '.claude', 'worktrees', 'calm-euler-0a1b2c');
+  fs.mkdirSync(emptied, { recursive: true });
+  const list = (id) => path.join(w.profiles[id], 'git-worktrees.json');
+  for (const id of ['personal', 'work']) fs.writeFileSync(list(id), JSON.stringify({ worktrees: { 'calm-euler-0a1b2c': { path: emptied, leasedBy: 'x' } } }));
+  w.open('personal', 60_000);
+  await w.desktop.sync();
+  assert.deepEqual(['personal', 'work'].map((id) => Object.keys(JSON.parse(fs.readFileSync(list(id), 'utf8')).worktrees).length), [1, 0]);
+  assert.equal(w.desktop.status().lastError, null);
+}));
