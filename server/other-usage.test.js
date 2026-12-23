@@ -42,3 +42,25 @@ test('mergeReports sums clients into each day and keeps a per-client slice', () 
   assert.equal(d.projects[0].tokens, 106);
   assert.equal(out.days[1].clients.Codex.total, 6);
 });
+
+test('OpenCode: reasoning counts as output, and every request keeps the rate for its size', async (t) => {
+  /** @type {any} */
+  let DatabaseSync;
+  const sqlite = 'node:sqlite';
+  try { ({ DatabaseSync } = await import(sqlite)); } catch { return t.skip('this Node has no SQLite'); }
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'other-usage-'));
+  try {
+    const file = path.join(home, 'opencode.db');
+    const db = new DatabaseSync(file);
+    db.exec('CREATE TABLE message (data TEXT)');
+    const message = (tokens) => db.prepare('INSERT INTO message VALUES (?)').run(JSON.stringify({ role: 'assistant', modelID: 'claude-haiku-5-5', time: { created: NOW }, tokens }));
+    message({ input: 100000, output: 20, reasoning: 80, cache: { read: 0, write: 0 }, total: 100100 });
+    message({ input: 100001, output: 0, reasoning: 0, cache: { read: 0, write: 0 }, total: 100001 }); // Haiku 5.5 costs more above 100,000
+    db.close();
+    const s = createOtherUsageStore({ now: () => NOW });
+    await s.scanOnce({ codexHomes: [], openCodeDb: file });
+    const c = s.getDays(7, NOW)[0].clients.OpenCode;
+    assert.deepEqual([c.requests, c.input, c.output, c.reasoning, c.total], [2, 200001, 100, 80, 200101]);
+    assert.equal(c.cost.toFixed(7), ((100000 * 0.1 + 100 * 0.5 + 100001 * 0.5) / 1e6).toFixed(7));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
