@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { normalizeHost, parseAllowedHosts, hostAllowed, originAllowed, tokenOk, parseJsonText, readBody, resolveStaticPath, writeFileAtomic, createInflight, guardMutation, HttpError } from './http-utils.js';
+import { normalizeHost, parseAllowedHosts, hostAllowed, originAllowed, tokenOk, parseJsonText, readBody, resolveStaticPath, writeFileAtomic, createInflight, fromThisComputer, guardMutation, HttpError } from './http-utils.js';
 
 test('hosts are case-insensitive and ignore ports', () => {
   const allowed = parseAllowedHosts('MyPC, dash.lan:4777');
@@ -94,4 +94,14 @@ test('guardMutation: origin, token, content type', () => {
   assert.equal(guardMutation(h, { allowAnyHost: true }).status, 403);
   assert.equal(guardMutation(h, { token: 'x' }).status, 403);
   assert.equal(guardMutation({ ...h, authorization: 'Bearer x' }, { token: 'x', allowAnyHost: true }), null);
+});
+
+test('other devices can look, but change something only with the token', () => {
+  const at = (remoteAddress, localAddress = '192.168.1.5') => fromThisComputer({ remoteAddress, localAddress });
+  assert.deepEqual(['127.0.0.1', '::1', '::ffff:127.0.0.1', '192.168.1.5', '::ffff:192.168.1.5'].map((address) => at(address)), [true, true, true, true, true]);
+  assert.deepEqual([at('192.168.1.9'), at('::ffff:192.168.1.9'), at(undefined)], [false, false, false]);
+  const h = { host: '192.168.1.5:4777', origin: 'http://192.168.1.5:4777' };
+  assert.match(guardMutation(h, { local: false }).error, /DASHBOARD_TOKEN/);
+  assert.equal(guardMutation(h, { local: true }), null);
+  assert.equal(guardMutation({ ...h, 'x-dashboard-token': 'x' }, { local: false, token: 'x' }), null);
 });

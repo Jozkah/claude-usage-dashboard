@@ -40,7 +40,7 @@ import { fetchOpenCodeStatus } from './opencode-go.js';
 import { CLI_PROVIDERS, folderVariable, isCliProvider, isClaudeAccount } from './cli-providers.js';
 import { createCodexSessionReader } from './codex-sessions.js';
 import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, streamFile, writeFileAtomic,
-  parseAllowedHosts, hostAllowed, guardMutation, SECURITY_HEADERS } from './http-utils.js';
+  parseAllowedHosts, hostAllowed, fromThisComputer, guardMutation, SECURITY_HEADERS } from './http-utils.js';
 import { slug, expandHome, normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints,
   desktopProfileFor, dropSessionVariables, terminalEnv } from './account-utils.js';
 import { createSessionReader } from './sessions.js';
@@ -404,7 +404,9 @@ function hostOk(req) {
    set by opening /?token=...). With ALLOW_ANY_HOST the host check is off, so a token is required.
    Returns true when blocked (response already sent). */
 function blocked(req, res) {
-  const denied = guardMutation(req.headers, { token: DASHBOARD_TOKEN, allowAnyHost: ALLOW_ANY_HOST });
+  // In Docker every request comes from the address of the container network.
+  const local = Boolean(ACCOUNTS_DIR) || fromThisComputer(req.socket);
+  const denied = guardMutation(req.headers, { token: DASHBOARD_TOKEN, allowAnyHost: ALLOW_ANY_HOST, local });
   if (!denied) return false;
   sendJson(res, denied.status, { error: denied.error });
   return true;

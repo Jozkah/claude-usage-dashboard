@@ -78,14 +78,22 @@ export function hasBody(headers) {
   return (Number.isFinite(len) && len > 0) || Boolean(headers['transfer-encoding']);
 }
 
+/** True for a request from the computer the server runs on, also when it uses the network address of that computer. */
+export function fromThisComputer({ remoteAddress, localAddress }) {
+  const plain = (address) => String(address || '').replace(/^::ffff:/, '');
+  const from = plain(remoteAddress);
+  return from === '::1' || from.startsWith('127.') || (from !== '' && from === plain(localAddress));
+}
+
 /**
  * Guard for mutating routes. Returns null when allowed, else { status, error }.
- * 403: ALLOW_ANY_HOST without a token, cross-site/Origin mismatch, or bad token
- *      (token = x-dashboard-token header, Authorization: Bearer, or the cookie from /?token=...).
+ * 403: ALLOW_ANY_HOST without a token, another device without a token (`local` false), cross-site/Origin mismatch, or bad
+ *      token (token = x-dashboard-token header, Authorization: Bearer, or the cookie from /?token=...).
  * 415: a body is present but Content-Type is not application/json (bodiless requests are fine).
  */
-export function guardMutation(headers, { token = '', allowAnyHost = false } = {}) {
+export function guardMutation(headers, { token = '', allowAnyHost = false, local = true } = {}) {
   if (allowAnyHost && !token) return { status: 403, error: 'Forbidden' };
+  if (!local && !token) return { status: 403, error: 'Only possible on the computer the dashboard runs on. To allow it from other devices, set DASHBOARD_TOKEN there.' };
   if (!originAllowed(headers) || !tokenOk(headers, token)) return { status: 403, error: 'Forbidden' };
   if (hasBody(headers) && !/^application\/json\s*(;|$)/i.test(String(headers['content-type'] || ''))) {
     return { status: 415, error: 'Content-Type must be application/json.' };

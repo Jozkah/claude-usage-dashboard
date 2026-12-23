@@ -134,7 +134,7 @@ These actions need the dashboard to run directly on the computer with Claude Cod
 | `ALLOW_ANY_HOST` | off | `1` accepts any host name. Only on a network you trust |
 | `ACCOUNT_AUTO_SYNC` | on | `0` stops the 15-minute automatic account sync. It links every account's `projects` folder to the first account's (shared Claude Code chats) and copies missing skills, commands, agents, plugins and marketplaces between all accounts. It never overwrites or deletes. Run it on demand from an account's ⋮ menu → *Sync all accounts* |
 | `DASHBOARD_NO_REFRESH` | off | `1` stops the dashboard renewing expired Claude Code logins. By default it uses the stored refresh token (like Claude Code does) and writes the new tokens back to that folder's `.credentials.json` |
-| `DASHBOARD_TOKEN` | unset | Shared secret for mutating routes (add/delete account, sign-in, sync). Send as `X-Dashboard-Token` or `Authorization: Bearer`, or open `/?token=...` once to set a cookie. With `ALLOW_ANY_HOST=1` and no token, those routes return 403 |
+| `DASHBOARD_TOKEN` | unset | Shared secret for everything that changes something (add/delete account, sign-in, sync). Send as `X-Dashboard-Token` or `Authorization: Bearer`, or open `/?token=...` once to set a cookie. Without it, other devices can only look: changes are accepted from the computer the dashboard runs on, and with `ALLOW_ANY_HOST=1` from nowhere. Docker cannot tell devices apart, so there everyone who reaches the port can change the account list |
 | `DASHBOARD_SYNC_STATE_DIR` | `<DATA_DIR or home>/.claude-usage-sync` | Where the state of the sync, its backups and deleted chats are kept |
 | `NO_OPEN` | off | `1` stops it opening the browser on start |
 | `DESKTOP_AUTO_SYNC` | on for direct Windows and macOS installs | `0` stops the automatic sync of chats and sidebar groups between Claude Desktop profiles. *Sync Claude Desktop now* in the ⋮ menu still works |
@@ -142,7 +142,7 @@ These actions need the dashboard to run directly on the computer with Claude Cod
 Security: the server checks the `Host` and `Origin` headers so other web pages cannot read your usage. `ALLOW_ANY_HOST=1` switches the Host check off, so only use it on a trusted network. In Docker keep the published port on loopback (`127.0.0.1:4777:4777`, as in `docker-compose.yml`). The image listens on `0.0.0.0` inside the container, so a bare `docker run -p 4777:4777` exposes it to your network.
 
 To open it from your phone on the same Wi-Fi: `HOST=0.0.0.0 ALLOWED_HOSTS=<your-pc-ip> npm start`.
-That lets anyone on your network see your usage percentages (never your logins).
+That lets anyone on your network see your usage percentages (never your logins). Changing something from there needs `DASHBOARD_TOKEN`.
 
 ## Testing
 
