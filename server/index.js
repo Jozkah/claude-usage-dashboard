@@ -28,7 +28,7 @@ import { createUsageReader } from './usage-reader.js';
 import { fetchClaudeStatus, CLAUDE_WINDOWS } from './claude-usage.js';
 import { activeSessionState } from './session-activity.js';
 import { shareLocalChats } from './chat-sharing.js';
-import { findDesktopProfiles, desktopLogFolder, desktopNeedsSignIn } from './desktop-profiles.js';
+import { findDesktopProfiles, desktopLogFolder } from './desktop-profiles.js';
 import { openDesktop } from './desktop-window.js';
 import { openMacTerminal } from './mac-launch.js';
 import { desktopLabelSyncStatus } from './desktop-label-sync.js';
@@ -440,12 +440,10 @@ function serveStatic(req, res, pathname) {
 
 const MOCK_WINDOWS = { work: { open: true, waiting: 12, working: 0 } };
 /** What the dashboard shows about the Claude Desktop of an account. */
-function desktopState(account, profiles) {
-  const id = desktopIdOf(account);
-  const window = (MOCK ? MOCK_WINDOWS : desktopSyncStatus.profiles)[id];
-  const signIn = MOCK ? id === 'side' : Boolean(profiles[id]) && desktopNeedsSignIn(profiles[id]);
-  if (!window?.open && !signIn) return {};
-  return { desktop: { waiting: window?.waiting ?? 0, working: window?.working ?? 0, canRestart: Boolean(window?.open) && process.platform === 'win32', signIn } };
+function desktopState(account) {
+  const window = (MOCK ? MOCK_WINDOWS : desktopSyncStatus.profiles)[desktopIdOf(account)];
+  if (!window?.open) return {};
+  return { desktop: { waiting: window.waiting, working: window.working, canRestart: process.platform === 'win32' } };
 }
 
 async function handler(req, res) {
@@ -483,7 +481,7 @@ async function handler(req, res) {
       sessionLists = sessionLists.map((list) => list.map(({ pid, ...session }) => session));
       const list = statuses.map((v, i) => ({ ...v, plan: /^Team$/i.test(v.plan || '') ? `Team (${v.status === 'no_seat' ? 'no seat' : accounts[i].seatTier ? cap(accounts[i].seatTier) : 'seat unknown'})` : displayPlanName(v.plan),
         seatTier: accounts[i].seatTier || null, name: accounts[i].name, configDir: accounts[i].configDir, ...(accounts[i].provider ? { provider: accounts[i].provider } : {}),
-        ...desktopState(accounts[i], profiles),
+        ...desktopState(accounts[i]),
         sessions: MOCK ? [] : sessionLists[i] }));
       return sendJson(res, 200, { serverTime: Date.now(), mock: MOCK, accounts: list });
     }

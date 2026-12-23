@@ -40,8 +40,8 @@ export interface Account {
   message?: string;
   windows?: UsageWindow[];
   sessions?: ChatSession[];
-  /** Its Claude Desktop. `waiting`: changes from other accounts the open window does not show yet; `working`: chats running in it; `signIn`: its sign-in is too old for new chats. */
-  desktop?: { waiting: number; working: number; canRestart: boolean; signIn: boolean };
+  /** Its Claude Desktop. `waiting`: changes from other accounts the open window does not show yet; `working`: chats running in it. */
+  desktop?: { waiting: number; working: number; canRestart: boolean };
   stale?: boolean;
   staleMessage?: string;
 }

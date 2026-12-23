@@ -96,21 +96,6 @@ function RestartNote({ a, onRestart, restarting }: { a: Account; onRestart: (a: 
   );
 }
 
-/** What a person has to do in the Claude Desktop of this account, if anything. */
-function DesktopNotes({ a, onRestart, restarting }: { a: Account; onRestart: (a: Account) => void; restarting: boolean }) {
-  if (!restarting && !a.desktop?.waiting && !a.desktop?.signIn) return null;
-  return (
-    <div className="grid gap-2">
-      {a.desktop?.signIn && (
-        <p role="status" className="text-[12.5px] text-muted-fg">
-          <b className="font-semibold text-warn">Claude Desktop needs a new sign-in.</b> Log out and back in there, or chats may not start. Chats, names and groups are kept.
-        </p>
-      )}
-      <RestartNote a={a} onRestart={onRestart} restarting={restarting} />
-    </div>
-  );
-}
-
 /** Chats are known for Claude Code and Codex only. */
 const hasChats = (a: Account) => !a.provider || a.provider === 'codex';
 const chatSummary = (a: Account) => {
@@ -225,7 +210,7 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
           </div>
         </div>
         {(a.sessions?.length ?? 0) > 0 && <div className="mt-4"><Chats a={a} /></div>}
-        <div className="mt-4 empty:hidden"><DesktopNotes a={a} onRestart={onRestart} restarting={restarting} /></div>
+        <div className="mt-4 empty:hidden"><RestartNote a={a} onRestart={onRestart} restarting={restarting} /></div>
       </article>
     );
   }
@@ -262,7 +247,7 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
             {main.map((w) => <UsageBar key={w.key} w={w} label={shortLabel(w)} account={a} now={now} />)}
           </div>
           {weeklyPending && <p className="text-[12.5px] text-subtle-fg">Weekly limit: {needsLogin ? 'sign in to check it' : 'checked with the next usage update'}.</p>}
-          <DesktopNotes a={a} onRestart={onRestart} restarting={restarting} />
+          <RestartNote a={a} onRestart={onRestart} restarting={restarting} />
         </div>
       </div>
       {open && (

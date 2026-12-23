@@ -127,9 +127,9 @@ export function AccountTile({ account: a, now, onOpen, onContextMenu }: Props) {
       <div className="mt-auto truncate text-[11.5px] text-subtle-fg">
         {dim ? <span className="font-medium text-warn">{needsLogin ? 'Sign in needed' : 'Not live'} · read {fmtAgo(now - a.fetchedAt)}</span> : reset ? <Reset at={reset.at} /> : a.provider ? a.provider : `${a.sessions?.length ?? 0} open chats`}
       </div>
-      {(a.desktop?.signIn || !!a.desktop?.waiting) && (
-        <div className={`-mt-2 truncate text-[11.5px] ${a.desktop.signIn ? 'font-medium text-warn' : 'text-subtle-fg'}`}>
-          {a.desktop.signIn ? 'Desktop needs a new sign-in' : `Desktop shows ${a.desktop.waiting} change${a.desktop.waiting === 1 ? '' : 's'} after a restart`}
+      {!!a.desktop?.waiting && (
+        <div className="-mt-2 truncate text-[11.5px] text-subtle-fg">
+          Desktop shows {a.desktop.waiting} change{a.desktop.waiting === 1 ? '' : 's'} after a restart
         </div>
       )}
     </div>

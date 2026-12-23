@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createChatIndex, desktopLogFolder, desktopNeedsSignIn, findDesktopProfiles, findMacDesktopProfiles, findWindowsDesktopProfiles } from './desktop-profiles.js';
+import { createChatIndex, desktopLogFolder, findDesktopProfiles, findMacDesktopProfiles, findWindowsDesktopProfiles } from './desktop-profiles.js';
 
 function profile() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-profile-'));
@@ -150,20 +150,6 @@ test('discovers a newly signed-in profile without requiring a Work profile', { s
     fs.mkdirSync(path.join(work2, 'claude-code-sessions', 'account', 'device'), { recursive: true });
     assert.deepEqual(findWindowsDesktopProfiles(local), { personal, work2 });
   } finally { fs.rmSync(local, { recursive: true, force: true }); }
-});
-
-test('a profile whose sign-in is too old is recognized from its settings file', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-sign-in-'));
-  try {
-    const file = path.join(root, 'config.json');
-    assert.equal(desktopNeedsSignIn(root), false);
-    fs.writeFileSync(file, '\uFEFF' + JSON.stringify({ 'oauth:tokenCacheV2': 'encrypted', 'oauth:staleSessionLatch': 'encrypted' }));
-    assert.equal(desktopNeedsSignIn(root), true);
-    fs.writeFileSync(file, JSON.stringify({ 'oauth:tokenCacheV2': 'encrypted' }));
-    assert.equal(desktopNeedsSignIn(root), false);
-    fs.writeFileSync(file, '{"oauth:stale');
-    assert.equal(desktopNeedsSignIn(root), false);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
 test('the log of the installed app is outside its profile, unless an older version still writes it there', () => {

@@ -207,13 +207,3 @@ export function desktopLogFolder(id, profile, local = process.env.LOCALAPPDATA) 
   const changedAt = (folder) => fs.statSync(path.join(folder, 'main.log'), { throwIfNoEntry: false })?.mtimeMs || 0;
   return changedAt(installed) > changedAt(own) ? installed : own;
 }
-
-/**
- * Whether Claude Desktop noted that the sign-in of this profile is too old. It then gets no new tokens, so chats fail
- * to start with "Your sign-in has expired" until a person logs out and in again; Desktop removes the note after that.
- * @param {string} directory
- */
-export function desktopNeedsSignIn(directory) {
-  try { return Boolean(readJson(path.join(directory, 'config.json'))['oauth:staleSessionLatch']); }
-  catch { return false; } // no Desktop profile, or being written right now
-}
