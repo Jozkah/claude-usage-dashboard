@@ -1,9 +1,9 @@
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createBackup, listBackups, backupsDir, moveToTrash } from './sync-support.js';
+import { createBackup, listBackups, backupsDir, moveToTrash, writeFileAtomic, pruneOldChatBackups } from './sync-support.js';
 
 test('backups land in the state dir backups folder, are unique and pruned', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-support-'));
@@ -36,5 +36,52 @@ test('moveToTrash keeps the content and removes the original', () => {
     const moved = moveToTrash(file, 'chats', { stateDir: path.join(root, 'state') });
     assert.equal(fs.existsSync(file), false);
     assert.equal(fs.readFileSync(moved, 'utf8'), 'data');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an atomic write reaches the disk before it replaces the old file', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-atomic-'));
+  const steps = [];
+  const sync = fs.fsyncSync;
+  const rename = fs.renameSync;
+  try {
+    const file = path.join(root, 'config.json');
+    fs.writeFileSync(file, 'old');
+    mock.method(fs, 'fsyncSync', (fd) => { steps.push('flush'); return sync(fd); });
+    mock.method(fs, 'renameSync', (from, to) => { steps.push('rename'); return rename(from, to); });
+    writeFileAtomic(file, 'new');
+    // Renaming unflushed data is how a power cut turned Desktop files into runs of NUL bytes.
+    assert.deepEqual(steps, ['flush', 'rename']);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'new');
+    assert.deepEqual(fs.readdirSync(root), ['config.json']);
+  } finally { mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a backup can hold given content instead of a copy of the file', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-content-'));
+  try {
+    const stateDir = path.join(root, 'state');
+    const file = path.join(root, 'local_a.json');
+    fs.writeFileSync(file, 'the whole large record');
+    const backup = createBackup(file, 'sync', { stateDir, content: 'only what matters' });
+    assert.equal(fs.readFileSync(backup, 'utf8'), 'only what matters');
+    assert.deepEqual(listBackups(file, 'sync', { stateDir }), [backup]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('old chat backups are removed by age, everything else is left alone', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-prune-'));
+  try {
+    const now = Date.parse('2026-12-23T12:00:00Z');
+    const names = {
+      oldChat: 'local_aa.json-1234abcd.backup-stale-2026-10-01T10-00-00-000Z',
+      newChat: 'local_aa.json-1234abcd.backup-stale-2026-12-20T10-00-00-000Z',
+      plainOld: 'local_bb.json.backup-2026-10-01T10-00-00-000Z-2',
+      config: 'claude_desktop_config.json-1234abcd.backup-2026-10-01T10-00-00-000Z',
+      pointer: 'local_aa.json',
+    };
+    for (const name of Object.values(names)) fs.writeFileSync(path.join(root, name), 'x');
+    assert.equal(pruneOldChatBackups([root, path.join(root, 'missing')], { now }), 2);
+    assert.deepEqual(fs.readdirSync(root).sort(), [names.newChat, names.config, names.pointer].sort());
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

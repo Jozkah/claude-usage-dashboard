@@ -43,19 +43,21 @@ export function listBackups(file, kind = '', { stateDir } = {}) {
 }
 
 // Creates a uniquely named backup of `file` in the dedicated backups folder and keeps only
-// the newest `keep` backups of the same kind. Works for files and directories.
-/** @param {string} file @param {string} [kind] @param {{ keep?: number, stateDir?: string }} [options] */
-export function createBackup(file, kind = '', { keep = DEFAULT_KEEP, stateDir } = {}) {
+// the newest `keep` backups of the same kind. Works for files and directories. With `content`
+// that text is stored instead of a copy (chat records are mostly connector data nobody needs back).
+/** @param {string} file @param {string} [kind] @param {{ keep?: number, stateDir?: string, content?: string }} [options] */
+export function createBackup(file, kind = '', { keep = DEFAULT_KEEP, stateDir, content } = {}) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const label = kind ? `${kind}-` : '';
-  const directory = fs.statSync(file).isDirectory();
+  const directory = content === undefined && fs.statSync(file).isDirectory();
   const dir = backupsDir(stateDir);
   fs.mkdirSync(dir, { recursive: true });
   let backup;
   for (let counter = 0; ; counter++) {
     backup = path.join(dir, `${backupBase(file)}.backup-${label}${stamp}${counter ? `-${counter}` : ''}`);
     try {
-      if (directory) fs.cpSync(file, backup, { recursive: true, errorOnExist: true, force: false });
+      if (content !== undefined) fs.writeFileSync(backup, content, { flag: 'wx' });
+      else if (directory) fs.cpSync(file, backup, { recursive: true, errorOnExist: true, force: false });
       else fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
       break;
     } catch (error) {
@@ -70,6 +72,25 @@ export function pruneBackups(file, kind = '', keep = DEFAULT_KEEP, stateDir) {
   pruneMatching(backupsDir(stateDir), `${backupBase(file)}.backup-${kind ? `${kind}-` : ''}`, kind, keep);
   // Older versions left backups next to the original; keep those trimmed too.
   pruneMatching(path.dirname(file), `${path.basename(file)}.backup-${kind ? `${kind}-` : ''}`, kind, keep);
+}
+
+const CHAT_BACKUP = /^local_[0-9a-f-]+\.json.*\.backup-(?:[a-z]+-)?(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z/i;
+
+// Chat records change all the time and there are hundreds of them, so their backups also expire by age.
+// Settings and sidebar backups are few and only limited by count.
+/** @param {string[]} dirs @param {{ maxAgeMs?: number, now?: number }} [options] */
+export function pruneOldChatBackups(dirs, { maxAgeMs = 30 * 86_400_000, now = Date.now() } = {}) {
+  let removed = 0;
+  for (const dir of dirs) {
+    let names;
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      const match = CHAT_BACKUP.exec(name);
+      if (!match || now - Date.parse(`${match[1]}T${match[2]}:${match[3]}:${match[4]}.${match[5]}Z`) < maxAgeMs) continue;
+      try { fs.rmSync(path.join(dir, name), { force: true }); removed++; } catch { /* locked: next time */ }
+    }
+  }
+  return removed;
 }
 
 // Moves a file into <state dir>/trash/<label>/ instead of deleting it; keeps the newest `keep`.
@@ -93,10 +114,14 @@ export function moveToTrash(file, label, { stateDir, keep = 200 } = {}) {
   return target;
 }
 
+// The data is flushed before the rename. Without that a power cut or blue screen shortly afterwards leaves
+// the new name pointing at a file full of NUL bytes, and the old content is gone.
 export function writeFileAtomic(file, content) {
   const temp = `${file}.sync-${crypto.randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(temp, content);
+    const fd = fs.openSync(temp, 'wx');
+    try { fs.writeFileSync(fd, content); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
     fs.renameSync(temp, file);
   } finally { fs.rmSync(temp, { force: true }); }
 }

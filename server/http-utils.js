@@ -169,12 +169,7 @@ export function streamFile(res, file, headers, method = 'GET') {
   });
 }
 
-/** Write via temp file + rename so a crash cannot leave a truncated file. */
-export function writeFileAtomic(file, text) {
-  const tmp = file + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, text);
-  try { fs.renameSync(tmp, file); } catch (e) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } throw e; }
-}
+export { writeFileAtomic } from './sync-support.js';
 
 /** Share one in-flight promise per key. */
 export function createInflight() {
