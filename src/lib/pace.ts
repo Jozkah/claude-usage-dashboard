@@ -55,6 +55,9 @@ export function valueAt(points: Pt[], t: number, maxGap = 12 * HOUR): number | n
   return before[1];
 }
 
+/** Readings of the window that began at `start`: it began at zero, whatever was read just before the reset. */
+const ofWindow = (points: Pt[], start: number): Pt[] => [[start, 0], ...points.filter((p) => p[0] > start + 60e3)];
+
 /** Local midnights (or hour starts) inside (start, now]. */
 function boundaries(start: number, now: number, unit: 'day' | 'hour'): number[] {
   const out: number[] = [];
@@ -75,7 +78,7 @@ export function checkpoints(points: Pt[], w: UsageWindow, now: number): Checkpoi
   const start = end - len;
   if (now < start) return null;
   const unit: 'day' | 'hour' = len >= 2 * DAY ? 'day' : 'hour';
-  const inWindow = points.filter((p) => p[0] >= start - 15 * 60e3);
+  const inWindow = ofWindow(points, start);
   const marks: Mark[] = [{ t: start, used: 0 }];
   for (const b of boundaries(start, now, unit)) marks.push({ t: b, used: valueAt(inWindow, b) });
   marks.push({ t: now, used: w.used });
@@ -105,10 +108,10 @@ export interface PaceInfo {
 }
 
 const fmtLeft = (ms: number) => {
-  const h = ms / HOUR;
-  if (h >= 48) return `${Math.floor(h / 24)}d ${Math.round(h % 24)}h`;
-  if (h >= 1) return `${Math.floor(h)}h ${Math.round((h % 1) * 60)}m`;
-  return `${Math.max(1, Math.round(h * 60))}m`;
+  const minutes = Math.max(1, Math.round(ms / 60e3));
+  const hours = Math.round(ms / HOUR);
+  if (minutes >= 48 * 60) return `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
 };
 
 /**
@@ -132,7 +135,7 @@ export function paceInfo(points: Pt[], w: UsageWindow, now: number): PaceInfo | 
 
   const average = w.used / elapsed; // percent per ms
   const look = unit === 'day' ? DAY : HOUR;
-  const then = valueAt(points.filter((p) => p[0] >= start - 15 * 60e3), now - look);
+  const then = valueAt(ofWindow(points, start), now - look);
   const span = Math.min(look, elapsed);
   const recent = then == null || span < look / 6 ? null : Math.max(0, w.used - then) / span;
   const rate = recent == null ? average : 0.6 * recent + 0.4 * average;

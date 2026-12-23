@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Account } from './types';
-import { levelFor } from './format';
+import { levelFor, tightest } from './format';
 
 const KEY = 'cud-notify';
 const THRESHOLD = 85;
@@ -44,11 +44,7 @@ export function useAlerts(accounts: Account[], notify: boolean) {
   const lastIcon = useRef('');
 
   useEffect(() => {
-    let top: number | null = null;
-    for (const a of accounts) {
-      if (a.status !== 'ok') continue;
-      for (const w of a.windows ?? []) if (top == null || w.used > top) top = w.used;
-    }
+    const top = tightest(accounts);
     document.title = top == null ? BASE_TITLE : `${Math.round(top)}% - ${BASE_TITLE}`;
 
     const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
@@ -57,8 +53,9 @@ export function useAlerts(accounts: Account[], notify: boolean) {
 
     const seen = prev.current;
     for (const a of accounts) {
-      if (a.status !== 'ok') continue;
+      if (a.status !== 'ok' || a.stale) continue;
       for (const w of a.windows ?? []) {
+        if (w.expired) continue;
         const id = `${a.id}:${w.key}`;
         const before = seen.get(id);
         seen.set(id, w.used);

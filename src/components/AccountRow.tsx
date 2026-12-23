@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
-import { ChevronDown, EllipsisVertical, KeyRound, TriangleAlert, Trash2, WifiOff } from 'lucide-react';
+import { ChevronDown, EllipsisVertical, KeyRound, TriangleAlert, Trash2, UserX, WifiOff } from 'lucide-react';
 import { ProviderIcon, providerOf } from './ProviderIcon';
 import { planClasses } from '../lib/plan';
 import type { Account, UsageWindow } from '../lib/types';
-import { colorVar, fmtAgo, isIdle, levelFor, mainWindows } from '../lib/format';
+import { colorVar, fmtAgo, isIdle, levelFor, mainWindows, retryNote } from '../lib/format';
 import { accountReset } from '../lib/reset';
 import { useNow } from '../lib/api';
 import { LONG_PRESS_MS, movedTooFar } from '../lib/keyboard';
@@ -17,6 +17,8 @@ interface Props {
   best?: boolean;
   onRemove: (a: Account) => void;
   onLogin: (a: Account) => Promise<void>;
+  onRestart: (a: Account) => void;
+  restarting?: boolean;
   onContextMenu?: (e: MouseEvent<HTMLElement>) => void;
   /** Opens the account action menu from a visible button (keyboard and touch friendly). */
   onMenu?: (anchor: HTMLElement) => void;
@@ -61,7 +63,7 @@ function Chats({ a }: { a: Account }) {
     <ul className="flex flex-col gap-1.5">
       {shown.map((s) => (
         <li key={s.id} className="flex min-w-0 items-center gap-2 text-[13px]">
-          <span title={s.state === 'paused' ? '5-hour limit reached' : s.state === 'waiting' ? 'Waiting' : 'Working'} className={`block size-[7px] shrink-0 rounded-full ${s.state === 'paused' ? 'bg-bad' : s.state === 'waiting' ? 'bg-warn' : 'bg-good'}`} />
+          <span title={s.state === 'paused' ? 'Usage limit reached' : s.state === 'waiting' ? 'Waiting' : 'Working'} className={`block size-[7px] shrink-0 rounded-full ${s.state === 'paused' ? 'bg-bad' : s.state === 'waiting' ? 'bg-warn' : 'bg-good'}`} />
           <span className="min-w-0 flex-1 truncate">{s.name || s.folder || 'Untitled chat'}</span>
           <span className="ml-auto shrink-0 text-[11.5px] text-subtle-fg">{s.state === 'paused' ? 'limit paused' : s.state === 'waiting' ? 'waiting' : 'working'}</span>
         </li>
@@ -71,6 +73,31 @@ function Chats({ a }: { a: Account }) {
   );
 }
 
+/** Claude Desktop reads chats and groups only when it starts, so an open window falls behind. */
+function RestartNote({ a, onRestart, restarting }: { a: Account; onRestart: (a: Account) => void; restarting: boolean }) {
+  const { waiting = 0, working = 0 } = a.desktop ?? {};
+  if (!restarting && !waiting) return null;
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[12.5px] text-muted-fg">
+      <span className="min-w-0 flex-1">
+        {restarting ? 'Claude Desktop restarts once it has saved everything…'
+          : `Its open Claude window does not show ${waiting} change${waiting === 1 ? '' : 's'} from other accounts yet.`}
+      </span>
+      {!restarting && (
+        <button
+          disabled={working > 0} onClick={() => onRestart(a)}
+          title={working ? `${working === 1 ? 'A chat is' : `${working} chats are`} still working in this window` : undefined}
+          className="rounded-lg border border-line bg-card px-3 py-1.5 text-xs font-semibold transition-transform active:scale-[0.96] disabled:opacity-50"
+        >
+          {working ? 'Chat still working' : 'Restart window'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Chats are known for Claude Code and Codex only. */
+const hasChats = (a: Account) => !a.provider || a.provider === 'codex';
 const chatSummary = (a: Account) => {
   const list = a.sessions ?? [];
   const working = list.filter((s) => s.working).length;
@@ -80,11 +107,11 @@ const chatSummary = (a: Account) => {
 };
 
 /** A ruled row in the accounts ledger. Click it to see chats, extra limits and the folder. */
-export function AccountRow({ account: a, now, best = false, onRemove, onLogin, onContextMenu, onMenu, onLongPress }: Props) {
+export function AccountRow({ account: a, now, best = false, onRemove, onLogin, onRestart, restarting = false, onContextMenu, onMenu, onLongPress }: Props) {
   const [open, setOpen] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const needsLogin = ['no_login', 'expired'].includes(a.authStatus ?? a.status);
+  const needsLogin = a.provider !== 'cursor' && ['no_login', 'expired'].includes(a.authStatus ?? a.status);
 
   const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null);
   const cancelPress = () => { if (press.current) { clearTimeout(press.current.timer); press.current = null; } };
@@ -147,9 +174,6 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
 
   const broken = a.status !== 'ok' || !a.windows?.length;
   const main = broken ? [] : mainWindows(a);
-  const five = main.find((w) => w.key === 'five_hour');
-  const week = main.find((w) => w.key === 'seven_day');
-  const tanks: [UsageWindow | undefined, string][] | null = main.length === 1 && !five && !week ? [[main[0], shortLabel(main[0])]] : null;
   const rest = broken ? [] : (a.windows ?? []).filter((w) => !main.includes(w));
   const weeklyPending = !broken && /^Team\b/i.test(a.plan ?? '') && !a.windows?.some((w) => w.key === 'seven_day');
 
@@ -161,15 +185,15 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
           <span className="truncate">{a.name}</span>{badge}
         </div>
         <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[12.5px] text-subtle-fg">
-          <span className="grid size-3.5 shrink-0 place-items-center">{broken ? <span className="size-[7px] rounded-full bg-warn" /> : isIdle(a) ? <span className="idle-dot !size-[7px]" title="Idle: nothing used in the current windows" /> : <span className="live-dot !size-[7px]" />}</span>
-          <span className="truncate">{chatSummary(a)} · {a.configDir}</span>
+          <span className="grid size-3.5 shrink-0 place-items-center">{broken || a.stale ? <span className="size-[7px] rounded-full bg-warn" /> : isIdle(a) ? <span className="idle-dot !size-[7px]" title="Idle: nothing used in the current windows" /> : <span className="live-dot !size-[7px]" />}</span>
+          <span className="truncate">{hasChats(a) ? `${chatSummary(a)} · ` : ''}{a.configDir}</span>
         </div>
       </div>
     </div>
   );
 
   if (broken) {
-    const Icon = a.status === 'no_login' || a.status === 'expired' ? KeyRound : a.status === 'error' ? WifiOff : TriangleAlert;
+    const Icon = a.status === 'no_login' || a.status === 'expired' ? KeyRound : a.status === 'no_seat' ? UserX : a.status === 'error' ? WifiOff : TriangleAlert;
     const message = a.message || (a.status === 'ok' ? 'The server returned no usage windows for this account yet. It will retry on the next poll.' : 'No details were reported. It will retry on the next poll.');
     return (
       <article {...touch} onContextMenu={onContextMenu} className="relative border-t border-line px-5 py-5 first:border-t-0">
@@ -180,18 +204,16 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
         <div className="mt-4 flex gap-3 rounded-xl bg-warn/10 p-4">
           <div className="grid size-9 shrink-0 place-items-center rounded-[10px] bg-warn/15 text-warn"><Icon className="size-4" /></div>
           <div className="min-w-0">
-            <div className="text-sm font-semibold">{a.status === 'no_login' ? 'CLI usage login missing' : a.status === 'expired' ? 'Login expired' : 'Can’t read usage'}</div>
-            <p className="mt-0.5 text-[13px] text-muted-fg">{message}</p>
+            <div className="text-sm font-semibold">{a.provider === 'cursor' && a.status === 'no_login' ? 'API key required' : a.provider === 'cursor' && a.status === 'expired' ? 'API key rejected' : a.status === 'no_login' ? 'CLI usage login missing' : a.status === 'expired' ? 'Login expired' : a.status === 'no_seat' ? 'No seat in the team' : 'Can’t read usage'}</div>
+            <p className="mt-0.5 text-[13px] text-muted-fg">{message}{retryNote(a, now)}</p>
             {loginButton}
           </div>
         </div>
         {(a.sessions?.length ?? 0) > 0 && <div className="mt-4"><Chats a={a} /></div>}
+        <div className="mt-4 empty:hidden"><RestartNote a={a} onRestart={onRestart} restarting={restarting} /></div>
       </article>
     );
   }
-
-  const shown: [UsageWindow | undefined, string][] = tanks ?? [[five, '5 hour'], [week, 'Weekly']];
-  const bars = shown.filter(([w]) => w) as [UsageWindow, string][];
 
   return (
     <article {...touch} onContextMenu={onContextMenu} className="relative border-t border-line first:border-t-0">
@@ -212,7 +234,7 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
           {a.stale && (
             <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg bg-warn/10 px-3 py-2 text-[12.5px]">
               <span className="font-semibold text-warn">Not live</span>
-              <span className="min-w-0 flex-1 text-muted-fg">Last read {fmtAgo(now - a.fetchedAt)}{a.staleMessage ? `. ${a.staleMessage}` : '.'}</span>
+              <span className="min-w-0 flex-1 text-muted-fg">Last read {fmtAgo(now - a.fetchedAt)}{a.staleMessage ? `. ${a.staleMessage}` : '.'}{retryNote(a, now)}</span>
               {needsLogin && (
                 <button disabled={signingIn} onClick={() => void signIn()} className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-primary-fg transition-transform active:scale-[0.96] disabled:opacity-50">
                   {signingIn ? 'Opening…' : 'Sign in'}
@@ -222,17 +244,20 @@ export function AccountRow({ account: a, now, best = false, onRemove, onLogin, o
             </div>
           )}
           <div className={`grid gap-5 ${a.stale ? 'opacity-55' : ''}`}>
-            {bars.map(([w, l]) => <UsageBar key={w.key} w={w} label={l} account={a} now={now} />)}
+            {main.map((w) => <UsageBar key={w.key} w={w} label={shortLabel(w)} account={a} now={now} />)}
           </div>
-          {!week && weeklyPending && <p className="text-[12.5px] text-subtle-fg">Weekly limit: {needsLogin ? 'sign in to check it' : 'checked with the next usage update'}.</p>}
+          {weeklyPending && <p className="text-[12.5px] text-subtle-fg">Weekly limit: {needsLogin ? 'sign in to check it' : 'checked with the next usage update'}.</p>}
+          <RestartNote a={a} onRestart={onRestart} restarting={restarting} />
         </div>
       </div>
       {open && (
         <div className="animate-fade grid gap-5 border-t border-line bg-frame/40 px-5 py-5 md:grid-cols-2">
-          <div>
-            <div className="mb-2 text-[12px] font-semibold text-muted-fg">Chats</div>
-            <Chats a={a} />
-          </div>
+          {hasChats(a) && (
+            <div>
+              <div className="mb-2 text-[12px] font-semibold text-muted-fg">Chats</div>
+              <Chats a={a} />
+            </div>
+          )}
           <div className="min-w-0">
             {rest.length > 0 && <div className="mb-4 grid gap-3.5">{rest.map((w) => <Bar key={w.key} w={w} now={now} account={a} />)}</div>}
             <div className="text-[12px] font-semibold text-muted-fg">Folder</div>

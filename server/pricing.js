@@ -1,10 +1,13 @@
 // Anthropic Claude API prices in USD per million tokens.
 // Source: https://platform.claude.com/docs/en/about-claude/pricing
 const PRICES = {
+  'fable-5-2': [8, 40, 0.025],
   'fable-5-1': [10, 50, 0.025],
   'fable-5': [10, 50, 0.1],
+  'mythos-5-2': [8, 40, 0.025],
   'mythos-5-1': [10, 50, 0.025],
   'mythos-5': [10, 50, 0.1],
+  'opus-5-6': [4, 20, 0.05],
   'opus-5-5': [4, 20, 0.05],
   'opus-5': [5, 25, 0.1],
   'opus-4-8': [5, 25, 0.1],
@@ -13,6 +16,7 @@ const PRICES = {
   'opus-4-5': [5, 25, 0.1],
   'opus-4-1': [15, 75, 0.1],
   'opus-4': [15, 75, 0.1],
+  'sonnet-5-6': [2, 10, 0.05],
   'sonnet-5-5': [2, 10, 0.05],
   'sonnet-5': [2, 10, 0.1],
   'sonnet-4-6': [3, 15, 0.1],
@@ -30,11 +34,11 @@ const PRICES = {
 
 /* Tokens are stored raw and priced at report time, so a price change needs no rescan.
    PRICING_VERSION is informational only; bump it when the table changes. */
-export const PRICING_VERSION = 4;
+export const PRICING_VERSION = 5;
 
 /* Above `threshold` prompt tokens (input + cache) a request is billed at the `i`/`o` rates.
    The log does not record the [1m] flag, so the size alone decides.
-   verified: live pricing page (2026-11) tiers only Haiku 5.5 (over 100k); Claude 4.6+ bill the 1M window flat.
+   verified: live pricing page (2026-12) tiers only Haiku 5.5 (over 100k); Claude 4.6+ bill the 1M window flat.
    verified:false rows are historical (Sonnet 4 / 4.5 charged 2x input, 1.5x output over 200k in the 1M beta)
    and are not on the current page; kept so old logs are not under-estimated. */
 export const LONG_PROMPT = {
@@ -45,8 +49,8 @@ export const LONG_PROMPT = {
 /* Every PRICES key is either in LONG_PROMPT or listed here as flat-priced across the whole window.
    A test requires one of the two, so adding a model forces a long-context decision. */
 export const FLAT_LONG_CONTEXT = [
-  'fable-5-1', 'fable-5', 'mythos-5-1', 'mythos-5', 'opus-5-5', 'opus-5', 'opus-4-8', 'opus-4-7', 'opus-4-6',
-  'sonnet-5-5', 'sonnet-5', 'sonnet-4-6', 'haiku-4-5',
+  'fable-5-2', 'fable-5-1', 'fable-5', 'mythos-5-2', 'mythos-5-1', 'mythos-5', 'opus-5-6', 'opus-5-5', 'opus-5', 'opus-4-8', 'opus-4-7', 'opus-4-6',
+  'sonnet-5-6', 'sonnet-5-5', 'sonnet-5', 'sonnet-4-6', 'haiku-4-5',
   // no 1M window existed for these
   'opus-4-5', 'opus-4-1', 'opus-4', 'haiku-3-5', 'haiku-3', 'sonnet-3-7', 'sonnet-3-5', 'sonnet-3', 'opus-3',
 ];
@@ -57,6 +61,9 @@ export const promptClass = (n) => (n > 200000 ? 2 : n > 100000 ? 1 : 0);
 export const promptOfClass = (c) => [0, 100001, 200001][c] || 0;
 
 const FAST_PRICES = {
+  'fable-5-2': [16, 80],
+  'mythos-5-2': [16, 80],
+  'opus-5-6': [8, 40],
   'opus-5-5': [8, 40],
   'opus-5': [10, 50],
   'opus-4-8': [10, 50],
@@ -64,18 +71,22 @@ const FAST_PRICES = {
 
 /* Non-Claude models, USD per million tokens, standard tier: [input, cached input, output, long input, long output].
    Cached input null = no cache discount listed (billed as input). Long rates apply when one request's prompt is larger
-   than the threshold; OpenAI 272k, Google 200k. Cache writes are not billed separately by these providers.
-   Sources: https://developers.openai.com/api/docs/pricing and https://aistudio.google.com/docs/pricing (checked 2026-11-04).
+   than the threshold; OpenAI 272k, Google 200k. Cache writes cost 1.25x input on GPT-6 and GPT-5.6, elsewhere they are input.
+   Sources: https://developers.openai.com/api/docs/pricing (checked 2026-12-23) and
+   https://aistudio.google.com/docs/pricing (checked 2026-11-04).
    The fast / priority / batch tiers are not visible in local logs, so everything is priced at the standard tier. */
 const OPENAI_LONG = 272000;
 const GOOGLE_LONG = 200000;
 const OTHER_PRICES = {
+  'gpt-6.3-astra': [8, 0.4, 40, 16, 60, OPENAI_LONG],
+  'gpt-6.2-astra': [8, 0.4, 40, 16, 60, OPENAI_LONG],
+  'gpt-6.2-sol': [2, 0.1, 10, 4, 15, OPENAI_LONG],
   'gpt-6-astra': [10, 1, 50, 20, 75, OPENAI_LONG],
   'gpt-6.1-sol': [2, 0.1, 10, 4, 15, OPENAI_LONG],
   'gpt-6.1-terra': [1, 0.05, 5, 2, 7.5, OPENAI_LONG],
   'gpt-6-luna': [0.1, 0.01, 0.5, 0.2, 0.75, OPENAI_LONG],
   'gpt-6-sol': [2, 0.2, 10, 4, 15, OPENAI_LONG],
-  'gpt-5.6-sol': [4, 0.4, 20, 8, 30, OPENAI_LONG],
+  'gpt-5.6-sol': [5, 0.5, 30, 10, 45, OPENAI_LONG],
   'gpt-5.6-terra': [2, 0.2, 12, 4, 18, OPENAI_LONG],
   'gpt-5.6-luna': [0.2, 0.02, 1.2, 0.4, 1.8, OPENAI_LONG],
   'gpt-5.5': [5, 0.5, 30, 10, 45, OPENAI_LONG],
@@ -117,21 +128,22 @@ const OTHER_STEPS = {
 };
 const todayKey = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
-function otherPriceFor(model) {
+function otherPriceFor(model, day) {
   const key = String(model || '').toLowerCase().replace(/\\/g, '/').split('/').filter(Boolean).pop()
     ?.replace(/:latest$/, '').replace(/-\d{4}-\d{2}-\d{2}$/, '');
   let rates = key && Object.hasOwn(OTHER_PRICES, key) ? OTHER_PRICES[key] : null;
   if (!rates) return null;
   const step = OTHER_STEPS[key];
-  if (step && todayKey() >= step[0]) rates = [...step[1], undefined, undefined, rates[5]];
+  if (step && day >= step[0]) rates = [...step[1], undefined, undefined, rates[5]];
   const [i, cached, o, longIn, longOut, threshold] = rates;
   return {
-    i, o, read: cached == null ? 1 : cached / i, w5: 1, w1: 1,
+    i, o, read: cached == null ? 1 : cached / i, w5: /^gpt-(6|5\.6)/.test(key) ? 1.25 : 1, w1: 1,
     long: longIn ? { threshold, i: longIn, o: longOut, verified: true } : undefined, fast: undefined,
   };
 }
 
-export function priceFor(model) {
+/** Rates of a model on a day ('YYYY-MM-DD', default today), or null when no public price is known. */
+export function priceFor(model, day = todayKey()) {
   const normalized = String(model || '').toLowerCase().replace(/^anthropic\./, '').replace(/\[[^\]]*\]$/, '');
   let key = null;
   let match = /^claude-(fable|mythos|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2})(?!\d))?(?:[-@]\d{8})?(?:-v\d+(?::\d+)?)?$/.exec(normalized);
@@ -141,7 +153,7 @@ export function priceFor(model) {
   }
   const rates = key && PRICES[key];
   if (rates) return { i: rates[0], o: rates[1], read: rates[2], long: LONG_PROMPT[key], fast: FAST_PRICES[key] };
-  return otherPriceFor(model);
+  return otherPriceFor(model, day);
 }
 
 export function costOf(price, usage) {

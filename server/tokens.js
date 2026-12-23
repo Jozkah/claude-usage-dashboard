@@ -7,20 +7,24 @@
  * - Only covers this computer. Phone and other PCs never write logs here.
  * - Raw token counts are stored per day and per (model, project, price-affecting flags);
  *   cost is computed when a report is built, so price changes need no rescan.
- *   Bump STATE_VERSION when the stored layout changes: old state is dropped and logs are re-read once.
- * - Days are bucketed in the server's local timezone. The timezone is stored with the state and
- *   a change triggers one rescan.
+ *   A new STATE_VERSION must take over the stored days, because the logs of many are deleted by now, and needs a file of
+ *   its own: an older dashboard would take the new file for a missing one and replace it.
+ * - Every fork of a chat is a new log with a copy of all its messages, so each message is counted by its id, once. The ids
+ *   are kept next to the state, in a file that only grows (`<state>.ids`, 6 bytes each).
+ * - Days are bucketed in the server's local timezone at the time of reading.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { priceFor, costOf, promptClass, promptOfClass } from './pricing.js';
 
-const STATE_VERSION = 5;
-const SEEN_LIMIT = 100000; // committed message keys kept for de-duplication across files
+const STATE_VERSION = 6;
+const SAVE_MS = 10 * 60 * 1000; // the state is some MB; after a crash only these minutes are read again
+const GONE_MS = 30 * 864e5; // a log that cannot be found is remembered this long: its drive or folder may come back
+const ID_BYTES = 6;
 const HEAD_BYTES = 64; // first and last-read bytes of a file remembered to detect a rewrite
+const LOGS_KEPT_DAYS = 30; // unless told otherwise, Claude Code deletes the logs of chats that rested this long
 const CHUNK_CHARS = 1 << 20; // state is serialized and written in pieces of about this size
-const currentTz = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { return ''; } };
 
 const pad = (n) => String(n).padStart(2, '0');
 const dayKey = (ts) => {
@@ -48,14 +52,50 @@ function priceOf(model) {
   return priceMemo.get(model);
 }
 
-const hashKey = (id, requestId) => crypto.createHash('sha1').update(`${id}|${requestId || ''}`).digest('base64').slice(0, 16);
+/** 48 bits of a hash: enough to tell millions of messages apart, and exact in a JavaScript number. Never 0. */
+const idFrom = (hash) => hash.readUIntBE(0, ID_BYTES) || 1;
+const fromVersion5 = (key) => idFrom(Buffer.from(key, 'base64'));
+const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+const hashKey = (id, requestId) => idFrom(crypto.createHash('sha1').update(`${id}|${requestId || ''}`).digest());
+
+/** A set of such numbers in one flat list, 0 marks a free place: 16 MB for a million, a third of what a Set takes. */
+function createIdSet() {
+  let slots = new Float64Array(1 << 16);
+  let size = 0;
+  const place = (list, id) => {
+    let i = (id >>> 0) & (list.length - 1);
+    while (list[i] !== 0 && list[i] !== id) i = (i + 1) & (list.length - 1);
+    return i;
+  };
+  return {
+    has: (id) => slots[place(slots, id)] === id,
+    add(id) {
+      if ((size + 1) * 4 > slots.length * 3) {
+        const bigger = new Float64Array(slots.length * 2);
+        for (const old of slots) if (old !== 0) bigger[place(bigger, old)] = old;
+        slots = bigger;
+      }
+      const i = place(slots, id);
+      if (slots[i] === 0) { slots[i] = id; size += 1; }
+    },
+  };
+}
+
+/** Claude Code logs a stopped request as a message with exactly this text. Longer texts only quote it. */
+const isInterruption = (content) => (Array.isArray(content) ? content : [{ type: 'text', text: content }])
+  .some((block) => block?.type === 'text' && /^\[Request interrupted by user[^\]]*\]$/.test(block.text));
 
 /** Key of one usage bucket: [model, project, speed, tier, geo, prompt-size class]. Values are [in,out,cr,c5,c1,search,requests]. */
 const variantKey = (r) => JSON.stringify([r.model, r.project, r.speed || '', r.tier || '', r.geo || '', promptClass(r.in + r.cr + r.c5 + r.c1)]);
 
-export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
-  const state = { v: STATE_VERSION, tz: currentTz(), files: {}, days: {} };
-  let seen = new Set();
+export function createTokenStore({ chunkSize = 8 * 1024 * 1024, now = Date.now } = {}) {
+  const state = { v: STATE_VERSION, files: {}, days: {} };
+  const seen = createIdSet(); // messages that are part of `days`
+  let newIds = []; // those of them the ids file does not hold yet
+  let storedIds = 0; // how many ids in the file belong to the last saved state
+  let former = null; // what version 5 counted, until all logs are read again: { days, files, seen, tz, copies: day -> how many }
+  let lastCopy = null;
+  let savedAt = 0;
   const progress = { scanning: false, ready: false, done: 0, total: 0, updatedAt: 0 };
   let stateFile = null;
   let dirty = false;
@@ -64,27 +104,78 @@ export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
   let buf = null;
   const parsedKeys = new Map();
 
-  function load(file) {
+  const idsFile = () => `${stateFile}.ids`;
+
+  /** The first of these files that is not damaged. Throws when one is there but cannot be read right now. */
+  function readState(files) {
+    for (const file of files) {
+      let text;
+      try { text = fs.readFileSync(file, 'utf8'); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+      try { return JSON.parse(text); } catch { /* damaged */ }
+      console.warn(`Token history: ${file} is damaged and was set aside.`);
+      try { fs.renameSync(file, `${file}.damaged`); } catch { /* the next save replaces it */ }
+    }
+    return null;
+  }
+
+  /**
+   * Older days cannot be read again, so when this throws, nothing is loaded and nothing gets saved; try again later.
+   * @param {string} file @param {string} [older] where version 5 keeps its state; that file stays as it is
+   */
+  function load(file, older) {
+    const j = readState([file, `${file}.bak`]) || (older && readState([older]));
+    let ids = Buffer.alloc(0);
+    if (j?.v === STATE_VERSION) {
+      try { ids = fs.readFileSync(`${file}.ids`); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
     stateFile = file;
-    try {
-      const j = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (j && j.v === STATE_VERSION && j.tz === state.tz) {
-        state.files = j.files || {};
-        state.days = j.days || {};
-        seen = new Set(Array.isArray(j.seen) ? j.seen : []);
-        progress.ready = true;
-        progress.updatedAt = j.updatedAt || 0;
-      }
-    } catch { /* first run */ }
+    if (j?.v !== 5 && j?.v !== STATE_VERSION) return; // first run
+    const { files = {}, days = {} } = j;
+    progress.ready = true;
+    progress.updatedAt = j.updatedAt || 0;
+    if (j.v === 5) { former = { files, days, seen: j.seen || [], tz: j.tz, copies: {} }; return; }
+    Object.assign(state, { files, days });
+    // More than the state counts were written just before a crash: those messages are read and counted again.
+    storedIds = Math.min(j.ids || 0, Math.floor(ids.length / ID_BYTES));
+    for (let i = 0; i < storedIds; i++) seen.add(ids.readUIntBE(i * ID_BYTES, ID_BYTES));
+  }
+
+  /**
+   * Version 5 remembered only the last 100,000 messages, so forks of older chats counted again. Now that all logs are read
+   * again, their count replaces the old one. It may only be lower by those copies, and only for days that are too young for
+   * Claude Code to have deleted logs of them: nobody can tell which part of an older day was a copy.
+   */
+  function settle() {
+    const requests = (day) => Object.values(day?.u || {}).reduce((n, c) => n + c[6], 0);
+    const young = cutoffKey(LOGS_KEPT_DAYS - 1, now());
+    const comparable = !former.tz || former.tz === timeZone(); // otherwise the days began at another hour
+    const kept = new Set();
+    for (const [day, old] of Object.entries(former.days)) {
+      const missing = requests(old) - requests(state.days[day]);
+      if (comparable && state.days[day] && missing <= (day > young ? former.copies[day] || 0 : 0)) continue;
+      state.days[day] = old;
+      kept.add(day);
+    }
+    // Messages that only the old totals contain must not count when their log or a fork of it appears later.
+    const waiting = new Map(Object.values(state.files).flatMap(({ pending }) => pending?.key ? [[pending.key, pending.day]] : []));
+    for (const id of former.seen.map(fromVersion5)) {
+      if (!seen.has(id) && (!waiting.has(id) || kept.has(waiting.get(id)))) remember(id);
+    }
+    // A log that is out of reach right now is part of the old totals: if it comes back, reading goes on where it stopped.
+    for (const [p, f] of Object.entries(former.files)) {
+      if (!state.files[p]?.offset) state.files[p] = { ...f, pending: f.pending && { ...f.pending, key: f.pending.key ? fromVersion5(f.pending.key) : null } };
+    }
+    former = null;
+    dirty = true;
   }
 
   /** Serialize the state in ~1 MB pieces (a consistent snapshot, no single giant JSON string), then write them async. */
-  function stateChunks() {
+  function stateChunks(idCount) {
     const chunks = [];
     let cur = [];
     let len = 0;
     const put = (str) => { cur.push(str); len += str.length; if (len >= CHUNK_CHARS) { chunks.push(cur.join('')); cur = []; len = 0; } };
-    put(`{"v":${state.v},"tz":${JSON.stringify(state.tz)},"updatedAt":${Number(progress.updatedAt) || 0}`);
+    put(`{"v":${state.v},"updatedAt":${Number(progress.updatedAt) || 0},"ids":${idCount}`);
     for (const key of ['files', 'days']) {
       put(`,"${key}":{`);
       let first = true;
@@ -94,35 +185,47 @@ export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
       }
       put('}');
     }
-    put(',"seen":[');
-    let first = true;
-    for (const k of seen) { put(`${first ? '' : ','}${JSON.stringify(k)}`); first = false; }
-    put(']}');
-    if (cur.length) chunks.push(cur.join(''));
+    put('}');
+    chunks.push(cur.join(''));
     return chunks;
   }
 
-  async function writeChunks(tmp, chunks) {
+  /** First the new ids, then the state that counts them, both flushed: a power cut must not leave a file full of zeros. */
+  async function writeAll(ids, chunks) {
+    if (ids.length) {
+      const bytes = Buffer.allocUnsafe(ids.length * ID_BYTES);
+      ids.forEach((id, i) => bytes.writeUIntBE(id, i * ID_BYTES, ID_BYTES));
+      const fh = await fs.promises.open(idsFile(), fs.constants.O_RDWR | fs.constants.O_CREAT);
+      try { await fh.write(bytes, 0, bytes.length, storedIds * ID_BYTES); await fh.sync(); } finally { await fh.close(); }
+    }
+    const tmp = `${stateFile}.tmp`;
     const fh = await fs.promises.open(tmp, 'w');
-    try { for (const c of chunks) await fh.write(c); } finally { await fh.close(); }
+    try { for (const c of chunks) await fh.write(c); await fh.sync(); } finally { await fh.close(); }
+    await fs.promises.rename(stateFile, `${stateFile}.bak`).catch(() => {}); // none yet
+    await fs.promises.rename(tmp, stateFile);
   }
 
   function save() {
-    if (!stateFile || !dirty || saving) return saving;
+    if (!stateFile || !dirty || saving || former) return saving; // until settle() the old state stays as it is
+    const ids = newIds;
+    const chunks = stateChunks(storedIds + ids.length); // right now: what is read from here on belongs to the next save
+    newIds = [];
     dirty = false;
-    let chunks;
-    try { chunks = stateChunks(); } catch { dirty = true; return null; }
-    const tmp = stateFile + '.tmp';
-    saving = writeChunks(tmp, chunks)
-      .then(() => fs.promises.rename(tmp, stateFile))
-      .catch(() => { dirty = true; }) // best effort
+    savedAt = now();
+    saving = writeAll(ids, chunks)
+      .then(() => { storedIds += ids.length; })
+      .catch((error) => { // tried again with the next save
+        console.warn(`Token history: could not save (${error.message}).`);
+        newIds = ids.concat(newIds);
+        dirty = true;
+      })
       .finally(() => { saving = null; });
     return saving;
   }
 
-  function remember(key) {
-    seen.add(key);
-    if (seen.size > SEEN_LIMIT) seen.delete(seen.values().next().value);
+  function remember(id) {
+    seen.add(id);
+    newIds.push(id);
   }
 
   function commit(r) {
@@ -136,41 +239,26 @@ export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
     dirty = true;
   }
 
-  /* A message is logged once per content block, all with the same message id. Keep the
-     last block's numbers (they are final) and commit when the id changes. Ids already
-     committed (any file) are skipped, so resumed or copied sessions do not double count. */
-  /** Failed requests (API error messages) and canceled ones (user interrupts) are counted per day as day.e = [failed, canceled]. */
-  function ingestEvent(line) {
+  /**
+   * What a log line stands for: a request with its tokens, a failed (event 0) or canceled (event 1) one, or null.
+   * `key` is its id; copies in other logs have the same one.
+   */
+  function parse(line) {
+    if (!(line.includes('"usage"') && line.includes('"assistant"')) && !line.includes('"isApiErrorMessage":true')
+      && !line.includes('[Request interrupted by user')) return null;
     let j;
-    try { j = JSON.parse(line); } catch { return; }
-    if (!j) return;
+    try { j = JSON.parse(line); } catch { return null; }
+    const day = j && dayKey(j.timestamp);
+    if (!day) return null;
     const failed = j.type === 'assistant' && j.isApiErrorMessage === true;
-    const canceled = !failed && j.type === 'user' && JSON.stringify(j.message?.content ?? '').includes('[Request interrupted by user');
-    if (!failed && !canceled) return;
-    const day = dayKey(j.timestamp);
-    if (!day) return;
-    if (j.uuid) {
-      const key = hashKey(j.uuid, 'event');
-      if (seen.has(key)) return;
-      remember(key);
+    if (failed || (j.type === 'user' && isInterruption(j.message?.content))) {
+      return { key: j.uuid ? hashKey(j.uuid, 'event') : null, day, event: failed ? 0 : 1 };
     }
-    const e = ((state.days[day] ||= { u: {} }).e ||= [0, 0]);
-    e[failed ? 0 : 1] += 1;
-    dirty = true;
-  }
-
-  function ingest(line, f) {
-    if (line.includes('"isApiErrorMessage":true') || line.includes('[Request interrupted by user')) { ingestEvent(line); return; }
-    if (!line.includes('"usage"') || !line.includes('"assistant"')) return;
-    let j;
-    try { j = JSON.parse(line); } catch { return; }
-    const msg = j && j.message;
-    if (!j || j.type !== 'assistant' || !msg || !msg.usage) return;
-    const u = msg.usage;
-    const day = dayKey(j.timestamp);
-    if (!day) return;
+    const msg = j.message;
+    const u = msg && msg.usage;
+    if (j.type !== 'assistant' || !u) return null;
     const model = msg.model || j.requestedModel || 'unknown';
-    if (model === '<synthetic>') return;
+    if (model === '<synthetic>') return null;
     const cc = u.cache_creation || {};
     const c1 = Number(cc.ephemeral_1h_input_tokens) || 0;
     const c5 = cc.ephemeral_5m_input_tokens != null
@@ -190,11 +278,30 @@ export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
       tier: u.service_tier,
       search: Number(u.server_tool_use?.web_search_requests) || 0,
     };
-    if (!rec.in && !rec.out && !rec.cr && !rec.c5 && !rec.c1 && !rec.search) return;
-    if (f.pending && rec.key && f.pending.key === rec.key) { f.pending = rec; return; }
-    if (rec.key && seen.has(rec.key)) return;
-    if (f.pending) commit(f.pending);
-    f.pending = rec;
+    return rec.in || rec.out || rec.cr || rec.c5 || rec.c1 || rec.search ? rec : null;
+  }
+
+  /* A message is logged once per content block, all with the same message id. Keep the
+     last block's numbers (they are final) and commit when the id changes. Ids already
+     committed (any file) are skipped, so resumed or copied sessions do not double count.
+     Failed and canceled requests are counted per day as day.e = [failed, canceled]. */
+  function ingest(line, f) {
+    const r = parse(line);
+    if (!r) return;
+    if (r.event === undefined && f.pending && r.key && f.pending.key === r.key) { f.pending = r; return; }
+    if (r.key && seen.has(r.key)) {
+      if (former && r.event === undefined && r.key !== lastCopy) former.copies[r.day] = (former.copies[r.day] || 0) + 1;
+      lastCopy = r.key;
+      return;
+    }
+    if (r.event === undefined) {
+      if (f.pending) commit(f.pending);
+      f.pending = r;
+      return;
+    }
+    if (r.key) remember(r.key);
+    ((state.days[r.day] ||= { u: {} }).e ||= [0, 0])[r.event] += 1;
+    dirty = true;
   }
 
   /* -------------------------------- scanning -------------------------------- */
@@ -291,14 +398,17 @@ export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
       const visited = new Map();
       for (const root of getRoots()) walk(root, files, visited);
       dirCache = visited;
-      if (files.length) { // forget logs that were deleted; their day totals stay
-        const present = new Set(files);
-        for (const p of Object.keys(state.files)) {
-          if (present.has(p)) continue;
-          if (state.files[p].pending) commit(state.files[p].pending);
-          delete state.files[p];
-          dirty = true;
+      const present = new Set(files);
+      for (const [p, f] of Object.entries(state.files)) { // forget logs that were deleted; their day totals stay
+        if (present.has(p)) {
+          if (f.gone) { delete f.gone; dirty = true; }
+          continue;
         }
+        if (!f.gone) { f.gone = now(); dirty = true; }
+        if (now() - f.gone < GONE_MS) continue;
+        if (f.pending) commit(f.pending);
+        delete state.files[p];
+        dirty = true;
       }
       const work = [];
       for (const p of files) {
@@ -319,12 +429,12 @@ export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
         if (Date.now() - lastSave > 20000) { save(); lastSave = Date.now(); }
         if (progress.done % 20 === 0) await new Promise((r) => setImmediate(r));
       }
+      if (former) settle();
       progress.scanning = false;
       progress.ready = true;
       progress.updatedAt = Date.now();
-      dirty = true;
       if (saving) await saving;
-      await save();
+      if (now() - savedAt >= SAVE_MS) await save();
     } finally {
       running = false;
     }
@@ -364,14 +474,15 @@ export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
       if (!aggs.has(day)) aggs.set(day, { requests: 0, failed: 0, canceled: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, unpriced: 0, models: {}, projects: {} });
       return aggs.get(day);
     };
-    for (const [day, b] of Object.entries(state.days)) {
+    const shown = former || state;
+    for (const [day, b] of Object.entries(shown.days)) {
       if (day < cutoff) continue;
       for (const [k, c] of Object.entries(b.u || {})) addUsage(agg(day), k, c);
       if (b.e) { const a = agg(day); a.failed += b.e[0] || 0; a.canceled += b.e[1] || 0; }
     }
     // each file's latest message is not committed yet: include it virtually, state stays untouched
     const counted = new Set();
-    for (const f of Object.values(state.files)) {
+    for (const f of Object.values(shown.files)) {
       const r = f.pending;
       if (!r || r.day < cutoff) continue;
       if (r.key) {
@@ -403,11 +514,23 @@ export function createTokenStore({ chunkSize = 8 * 1024 * 1024 } = {}) {
 const store = createTokenStore();
 
 /** getRoots() returns the project folders to read (called every round, so added accounts are picked up). */
-export function startTokenScanner({ getRoots, file }) {
-  store.load(file);
-  const round = () => { store.scanOnce(getRoots).catch(() => {}).finally(() => setTimeout(round, 60 * 1000).unref?.()); };
+export function startTokenScanner({ getRoots, file, older }) {
+  let loaded = false;
+  const round = async () => {
+    try {
+      if (!loaded) store.load(file, older);
+      loaded = true;
+      await store.scanOnce(getRoots);
+    } catch (error) {
+      if (!loaded) console.warn(`Token history: could not be read, next try in a minute (${error.message}).`);
+    }
+    setTimeout(round, 60 * 1000).unref?.();
+  };
   round();
 }
+
+/** Saves what was read since the last save. For the end of the server; a save every ten minutes runs by itself. */
+export const flushTokens = () => store.save();
 
 export function getTokenReport(days = 30, now = Date.now()) {
   return store.getReport(days, now);

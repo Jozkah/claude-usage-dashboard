@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { importVscodeChats, findVscodeTranscripts } from './vscode-chat-import.js';
-import { syncDesktopSessionRecords } from './desktop-chat-sync.js';
+import { syncDesktopChats } from './desktop-chat-sync.js';
 import { organizeDesktopFolders } from './desktop-folder-organizer.js';
 
 const A = '11111111-1111-4111-8111-111111111111';
@@ -34,6 +34,7 @@ function setup() {
   transcript(path.join(dir('C--Code-Alpha'), `${C}.jsonl`), C, 'claude-desktop', 'C:\\Code\\Alpha', 'desktop chat');
   return { root, configDir, profile, leaf, stateDir: path.join(root, 'state') };
 }
+const importInto = (profile, { configDir, stateDir }) => importVscodeChats({ personal: profile }, { configDirs: { personal: configDir }, stateDir });
 
 test('finds only VS Code extension transcripts', () => {
   const { root, configDir } = setup();
@@ -50,14 +51,14 @@ test('finds only VS Code extension transcripts', () => {
 test('imports each VS Code chat once and never again after it is removed', () => {
   const { root, configDir, profile, leaf, stateDir } = setup();
   try {
-    assert.equal(importVscodeChats(profile, { configDir, stateDir }).imported, 2);
+    assert.equal(importInto(profile, { configDir, stateDir }).imported, 2);
     const pointer = JSON.parse(fs.readFileSync(path.join(leaf, `local_${A}.json`), 'utf8'));
     assert.equal(pointer.cliSessionId, A);
     assert.equal(pointer.sessionId, `local_${A}`);
     assert.equal(pointer.adoptedFrom, 'vscode');
-    assert.equal(importVscodeChats(profile, { configDir, stateDir }).imported, 0);
+    assert.equal(importInto(profile, { configDir, stateDir }).imported, 0);
     fs.rmSync(path.join(leaf, `local_${A}.json`));
-    assert.equal(importVscodeChats(profile, { configDir, stateDir }).imported, 0);
+    assert.equal(importInto(profile, { configDir, stateDir }).imported, 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -66,7 +67,7 @@ test('skips chats Desktop already lists and chats still being written', () => {
   try {
     fs.writeFileSync(path.join(leaf, 'local_aaaa.json'), JSON.stringify({ sessionId: 'local_aaaa', cliSessionId: A }));
     fs.utimesSync(path.join(configDir, 'projects', 'C--Code-Beta', `${B}.jsonl`), new Date(), new Date());
-    assert.equal(importVscodeChats(profile, { configDir, stateDir }).imported, 0);
+    assert.equal(importInto(profile, { configDir, stateDir }).imported, 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -97,10 +98,42 @@ test('imported VS Code chats are copied to the other profile like any chat', () 
   try {
     const other = path.join(root, 'other');
     fs.mkdirSync(path.join(other, 'claude-code-sessions', 'acct2', 'device2'), { recursive: true });
-    importVscodeChats(profile, { configDir, stateDir });
-    const result = syncDesktopSessionRecords(profile, other, { stateDir });
-    assert.equal(result.toWork, 2);
+    importInto(profile, { configDir, stateDir });
+    assert.equal(syncDesktopChats({ personal: profile, other }, { stateDir }).copied.other, 2);
     const copied = fs.readdirSync(path.join(other, 'claude-code-sessions', 'acct2', 'device2')).filter((name) => name.startsWith('local_'));
     assert.deepEqual(copied.sort(), [`local_${A}.json`, `local_${B}.json`]);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('accounts that share one projects folder import a chat once, also when another account already lists it', () => {
+  const { root, configDir, profile, leaf, stateDir } = setup();
+  try {
+    const other = path.join(root, 'other');
+    const otherLeaf = path.join(other, 'claude-code-sessions', 'acct2', 'device2');
+    fs.mkdirSync(otherLeaf, { recursive: true });
+    const linked = path.join(root, 'cfg-other');
+    fs.mkdirSync(linked);
+    fs.symlinkSync(path.join(configDir, 'projects'), path.join(linked, 'projects'), 'junction');
+    fs.writeFileSync(path.join(otherLeaf, 'local_aaaa.json'), JSON.stringify({ sessionId: 'local_aaaa', cliSessionId: 'later', priorCliSessionIds: [A] }));
+    const profiles = { personal: profile, other };
+    assert.equal(importVscodeChats(profiles, { configDirs: { personal: configDir, other: linked }, stateDir }).imported, 1);
+    assert.deepEqual(fs.readdirSync(leaf), [`local_${B}.json`]);
+    assert.deepEqual(fs.readdirSync(otherLeaf), ['local_aaaa.json']);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a transcript that did not change is not read again', () => {
+  const { root, configDir, profile, stateDir } = setup();
+  try {
+    const seen = new Map();
+    const run = () => importVscodeChats({ personal: profile }, { configDirs: { personal: configDir }, stateDir, seen });
+    assert.equal(run().imported, 2);
+    assert.deepEqual([...seen.keys()].map((file) => path.basename(file)), [`${C}.jsonl`]); // the others are listed now
+    const file = path.join(configDir, 'projects', 'C--Code-Alpha', `${C}.jsonl`);
+    const read = fs.openSync;
+    let opened = 0;
+    fs.openSync = (...args) => { if (args[0] === file) opened++; return read(...args); };
+    try { run(); run(); } finally { fs.openSync = read; }
+    assert.equal(opened, 0);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

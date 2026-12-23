@@ -15,6 +15,7 @@
     "test:coverage": "node scripts/run-tests.mjs --experimental-test-coverage",
     "start": "node server/index.js",
     "start:mock": "cross-env MOCK=1 node server/index.js",
+    "setup:mac": "npm install --no-audit --no-fund && npm run build && node scripts/check-start.mjs && node scripts/install-mac.mjs",
     "typecheck": "tsc --noEmit",
     "prestart": "node scripts/check-start.mjs",
     "typecheck:server": "tsc -p tsconfig.server.json",

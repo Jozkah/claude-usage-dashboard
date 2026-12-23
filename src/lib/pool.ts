@@ -8,8 +8,10 @@ const windowLength = (key: string, lengthMs?: number): number | null =>
 export interface Segment {
   account: Account;
   w: UsageWindow | null;
-  /** Percent left in this account's window, null when there is no live reading. */
+  /** Percent left in this account's window at its last reading, null when there is none for the current period. */
   left: number | null;
+  /** Whether that reading is current. An older one is shown, but does not count for the pooled numbers. */
+  live: boolean;
   /** Share (0..1) of the window that has passed, null when unknown. */
   elapsed: number | null;
   resetAt: number | null;
@@ -19,11 +21,11 @@ export interface PoolRow {
   key: string;
   label: string;
   segments: Segment[];
-  /** Mean percent left over the accounts that have a reading. */
+  /** Mean percent left over the accounts with a current reading. */
   left: number | null;
   /** Mean share of the window that has passed. */
   elapsed: number | null;
-  /** Percent that comes back at the next reset (what has been used, pooled). */
+  /** Percent of the pool that comes back at the next reset: what the accounts that reset then have used. */
   refill: number | null;
   /** Milliseconds until the soonest reset. */
   resetIn: number | null;
@@ -67,18 +69,21 @@ export function poolLimits(accounts: Account[], providerOf: (a: Account) => stri
           const resetAt = w?.resetsAt ? Date.parse(w.resetsAt) : null;
           const ok = resetAt != null && Number.isFinite(resetAt);
           const elapsed = w && ok && len ? Math.min(1, Math.max(0, 1 - (resetAt! - now) / len)) : null;
-          return { account, w, left: w ? Math.max(0, Math.min(100, 100 - w.used)) : null, elapsed, resetAt: ok ? resetAt : null };
+          // a limit that is used up stays that way until it resets, so that reading does not get old
+          const live = !!w && (!account.stale || w.used >= 100);
+          return { account, w, left: w ? Math.max(0, Math.min(100, 100 - w.used)) : null, live, elapsed, resetAt: ok ? resetAt : null };
         });
-        const lefts = segments.flatMap((s) => (s.left == null ? [] : [s.left]));
-        const left = mean(lefts);
+        const current = segments.flatMap((s) => (s.live && s.left != null ? [{ used: 100 - s.left, elapsed: s.elapsed, resetAt: s.resetAt }] : []));
+        const used = mean(current.map((s) => s.used));
         // pace is judged only on accounts whose window has a reset clock, so a missing reading cannot skew it
-        const timed = segments.flatMap((s) => (s.elapsed == null || s.left == null ? [] : [{ used: 100 - s.left, elapsed: s.elapsed }]));
+        const timed = current.flatMap((s) => (s.elapsed == null ? [] : [{ used: s.used, elapsed: s.elapsed }]));
         const elapsed = mean(timed.map((t) => t.elapsed));
-        const resets = segments.flatMap((s) => (s.resetAt == null ? [] : [s.resetAt - now]));
-        const resetIn = resets.length ? Math.max(0, Math.min(...resets)) : null;
+        const resets = current.flatMap((s) => (s.resetAt == null ? [] : [s.resetAt]));
+        const next = resets.length ? Math.min(...resets) : null;
+        const refill = next == null ? null : current.reduce((sum, s) => sum + (s.resetAt != null && s.resetAt < next + 60e3 ? s.used : 0), 0) / current.length;
         let pace: PoolRow['pace'] = null;
         if (elapsed != null && elapsed >= 0.03) pace = paceBand(mean(timed.map((t) => t.used))!, elapsed);
-        return { key, label: rowLabel(key, sample), segments, left, elapsed, refill: left == null ? null : 100 - left, resetIn, pace };
+        return { key, label: rowLabel(key, sample), segments, left: used == null ? null : 100 - used, elapsed, refill, resetIn: next == null ? null : Math.max(0, next - now), pace };
       });
     if (rows.length) groups.push({ provider, rows });
   }

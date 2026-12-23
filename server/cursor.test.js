@@ -23,6 +23,13 @@ test('parseCursorUsage keeps each percentage as a window with the billing period
   assert.deepEqual(parseCursorUsage({}).windows, []);
 });
 
+test('parseCursorUsage: a period of a week is a weekly limit', () => {
+  const { windows } = parseCursorUsage({
+    billingCycleStart: '1762000000000', billingCycleEnd: String(1762000000000 + 7 * 864e5), planUsage: { totalPercentUsed: 12, autoPercentUsed: 10 },
+  });
+  assert.deepEqual(windows.map((w) => [w.key, w.label]), [['seven_day', 'Weekly · total'], ['seven_day_auto', 'Weekly · auto']]);
+});
+
 test('fetchCursorStatus: exchanges the key then reads usage; reports a missing key, bad key, limits and failures', async () => {
   assert.equal((await fetchCursorStatus(acc, { env: {} })).status, 'no_login');
   const calls = [];
@@ -40,9 +47,9 @@ test('fetchCursorStatus: exchanges the key then reads usage; reports a missing k
 
   const env = { CURSOR_API_KEY: 'key' };
   assert.equal((await fetchCursorStatus(acc, { env, fetchImpl: async () => json(401, {}) })).status, 'expired');
-  let waited = 0;
-  const limited = await fetchCursorStatus(acc, { env, now: () => 5, onRateLimit: (w) => { waited = w; }, fetchImpl: async () => json(429, {}) });
-  assert.equal(limited.retryAt, 5 + waited);
+  const limited = async (fetchImpl) => (await fetchCursorStatus(acc, { env, fetchImpl })).limited;
+  assert.deepEqual(await limited(async () => json(429, {})), { retryAfterMs: 0 });
+  assert.deepEqual(await limited(async (u) => (u.includes('exchange') ? json(200, { accessToken: 't' }) : json(429, {}))), { retryAfterMs: 0 });
   assert.equal((await fetchCursorStatus(acc, { env, fetchImpl: async (u) => (u.includes('exchange') ? json(200, {}) : json(200, {})) })).status, 'error');
   assert.match((await fetchCursorStatus(acc, { env, fetchImpl: async () => { throw new Error('offline'); } })).message, /offline/);
 });

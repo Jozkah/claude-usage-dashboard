@@ -25,8 +25,7 @@ interface Props { w: UsageWindow; label: string; account: Account; now: number }
  * The tick shows where even pacing would be, the hatched stretch is the projection to the reset.
  */
 export function UsageBar({ w, label, account, now }: Props) {
-  const weekly = w.key.startsWith('seven_day');
-  const hist = useHistory(account.id, w.key, weekly ? '7d' : '6h', account.fetchedAt || 0);
+  const hist = useHistory(account.id, w.key, w.key === 'five_hour' ? '6h' : '7d', account.fetchedAt || 0);
   const cp = useMemo(() => (hist.ready ? checkpoints(hist.points, w, now) : null), [hist.ready, hist.points, w, now]);
   const pace = useMemo(() => (hist.ready ? paceInfo(hist.points, w, now) : null), [hist.ready, hist.points, w, now]);
   const used = Math.max(0, Math.min(100, w.used));

@@ -44,7 +44,9 @@ export const TrendCard = memo(function TrendCard({ accounts, preferredId, tick, 
 
   const acc = okAccounts.find((a) => a.id === accId) ?? okAccounts[0];
   const showAll = accId === 'all';
-  const windows = acc?.windows ?? [];
+  // every limit once, under the name the first account gives it
+  const every = okAccounts.flatMap((a) => a.windows ?? []).filter((w, i, all) => all.findIndex((x) => x.key === w.key) === i);
+  const windows = showAll ? every : acc?.windows ?? [];
   const win = windows.find((w) => w.key === key) ?? windows[0];
 
   // the single-series fetch is only needed when one account is shown
@@ -77,16 +79,16 @@ export const TrendCard = memo(function TrendCard({ accounts, preferredId, tick, 
               {showAll ? `${okAccounts.length} accounts` : win ? <AnimatedNumber value={win.used} suffix="%" /> : '—'}
             </div>
             <div className="mt-2 text-xs text-muted-fg">
-              {showAll ? `Recorded usage for every account${win ? ` · limit: ${win.label}` : ''}` : win ? <>now · peak <span className="font-medium text-fg">{Math.round(peak)}%</span> in this range</> : 'No data yet'}
+              {showAll ? `Recorded usage for every account${win ? ` · limit: ${win.label}` : ''}` : win ? <>{acc?.stale ? 'last reading' : 'now'} · peak <span className="font-medium text-fg">{Math.round(peak)}%</span> in this range</> : 'No data yet'}
             </div>
           </div>
           <div className="flex min-w-0 max-w-full flex-wrap gap-2">
             <Select label="Account" className="min-w-0 max-w-full" value={showAll ? 'all' : acc?.id ?? ''} onChange={setAccId} options={[{ value: 'all', label: 'All accounts' }, ...okAccounts.map((a) => ({ value: a.id, label: a.name }))]} />
-            <Select label="Limit" className="min-w-0 max-w-full" value={win?.key ?? ''} onChange={setKey} options={(showAll ? [...new Map(okAccounts.flatMap((a) => a.windows ?? []).map((w) => [w.key, w])).values()] : windows).map((w) => ({ value: w.key, label: w.label }))} />
+            <Select label="Limit" className="min-w-0 max-w-full" value={win?.key ?? ''} onChange={setKey} options={windows.map((w) => ({ value: w.key, label: w.label }))} />
           </div>
         </div>
         <div className="mt-4">
-          {showAll ? <div className="space-y-3">{okAccounts.map((account) => <AccountTrend key={account.id} account={account} selectedKey={key} range={range} mode={mode} tick={tick} />)}</div>
+          {showAll ? <div className="space-y-3">{okAccounts.map((account) => <AccountTrend key={account.id} account={account} selectedKey={win?.key ?? key} range={range} mode={mode} tick={tick} />)}</div>
             : <UsageChart points={points} range={range} mode={mode} ready={ready} error={error} onRetry={retry} seriesKey={`${acc?.id}:${win?.key}`} />}
         </div>
       </div>

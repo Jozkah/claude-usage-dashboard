@@ -19,3 +19,16 @@ export function nextUsagePollAt(value, now, graceMs = RESET_GRACE_MS) {
   if (resets.some((reset) => !reset)) return now;
   return Math.max(...resets.map((reset) => reset.at)) + graceMs;
 }
+
+/** How long a "too many requests" answer asks to wait (seconds or a date), 0 when it does not say. */
+function retryAfterMs(res) {
+  const value = res.headers?.get('retry-after');
+  if (!value) return 0;
+  const ms = Number.isFinite(Number(value)) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return ms > 0 ? ms : 0;
+}
+
+/** The status every service reports for "too many requests"; usage-reader.js decides when to ask again. */
+export function rateLimited(base, res, service) {
+  return { ...base, status: 'error', message: `${service} is rate limiting usage.`, limited: { retryAfterMs: retryAfterMs(res) } };
+}

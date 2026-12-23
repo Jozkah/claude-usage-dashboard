@@ -1,15 +1,15 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { CURSOR_API, parseCursorUsage } from './cursor.js';
+import { rateLimited } from './usage-schedule.js';
 
 /**
- * Grok Build (xAI) subscription usage. Same approach as the Grok CLI itself: the login the CLI stores
- * (GROK_HOME/auth.json) is sent to the billing endpoint the CLI uses. The shape of the endpoint and of the
- * login file follows what t3code (github.com/pingdotgg/t3code) documents for the same CLI.
- * The endpoint is undocumented and may change without notice.
+ * Grok Build subscription usage. Current CLI logins use cursor::session and the dashboard RPC;
+ * older xAI logins use the billing endpoint. Both endpoints are undocumented and may change.
  */
 export const GROK_USAGE_URL = 'https://cli-chat-proxy.grok.com/v1/billing?format=credits';
 export const GROK_TIMEOUT_MS = 20_000;
-const SCOPES = ['https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828', 'https://accounts.x.ai/sign-in'];
+const SCOPES = ['cursor::session', 'https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828', 'https://accounts.x.ai/sign-in'];
 
 /** Reads the subscription login the CLI keeps. Null when missing, in API-key mode, or without a token. */
 export async function readGrokAuth(home) {
@@ -17,11 +17,12 @@ export async function readGrokAuth(home) {
   try { raw = JSON.parse(await fs.readFile(path.join(home, 'auth.json'), 'utf8')); } catch { return null; }
   if (!raw || typeof raw !== 'object') return null;
   // Never pick an arbitrary account from other deployments stored in the same file.
-  const entry = SCOPES.map((k) => raw[k]).find((v) => v && typeof v === 'object');
+  const scope = SCOPES.find((k) => raw[k] && typeof raw[k] === 'object');
+  const entry = scope && raw[scope];
   if (!entry || entry.auth_mode === 'api_key') return null;
   const token = typeof entry.key === 'string' ? entry.key.trim() : '';
   if (!token) return null;
-  return { token, email: typeof entry.email === 'string' ? entry.email.trim() : '' };
+  return { token, email: typeof entry.email === 'string' ? entry.email.trim() : '', ...(scope === 'cursor::session' ? { source: 'cursor' } : {}) };
 }
 
 const ms = (v) => {
@@ -56,9 +57,9 @@ export function parseGrokUsage(data) {
 /**
  * Status object for one Grok Build account, in the same shape as a Claude account's.
  * @param {{ id: string, name: string, configDir: string }} acc configDir already expanded
- * @param {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number, onRateLimit?: (waitMs: number) => void }} [opts]
+ * @param {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number }} [opts]
  */
-export async function fetchGrokStatus(acc, { fetchImpl = fetch, now = Date.now, timeout = GROK_TIMEOUT_MS, onRateLimit } = {}) {
+export async function fetchGrokStatus(acc, { fetchImpl = fetch, now = Date.now, timeout = GROK_TIMEOUT_MS } = {}) {
   const base = { id: acc.id, name: acc.name, configDir: acc.configDir, provider: 'grok', fetchedAt: now() };
   const auth = await readGrokAuth(acc.configDir);
   if (!auth) {
@@ -67,20 +68,23 @@ export async function fetchGrokStatus(acc, { fetchImpl = fetch, now = Date.now, 
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeout);
   try {
-    const res = await fetchImpl(GROK_USAGE_URL, { headers: { Authorization: 'Bearer ' + auth.token, 'User-Agent': 'claude-usage-dashboard/1.0' }, signal: ctl.signal, redirect: 'error' });
+    const currentLogin = auth.source === 'cursor';
+    const res = await fetchImpl(currentLogin ? `${CURSOR_API}/aiserver.v1.DashboardService/GetCurrentPeriodUsage` : GROK_USAGE_URL, {
+      method: currentLogin ? 'POST' : 'GET',
+      headers: currentLogin
+        ? { Authorization: 'Bearer ' + auth.token, 'Content-Type': 'application/json', 'connect-protocol-version': '1', 'x-cursor-client-type': 'cli' }
+        : { Authorization: 'Bearer ' + auth.token, 'User-Agent': 'claude-usage-dashboard/1.0' },
+      ...(currentLogin ? { body: '{}' } : {}), signal: ctl.signal, redirect: 'error',
+    });
     if (res.status === 401) return { ...base, status: 'expired', message: 'Grok login expired. Open Grok once with this account and it will refresh itself.' };
     if (res.status === 403) {
       let detail = '';
       try { detail = String((await res.json())?.error || ''); } catch { /* not JSON */ }
       return { ...base, status: 'error', message: detail.includes('privacy-mode') ? 'Switch your xAI account to Privacy Mode to show Grok usage limits.' : 'xAI refused the usage request (HTTP 403).' };
     }
-    if (res.status === 429) {
-      const wait = 5 * 60 * 1000;
-      if (onRateLimit) onRateLimit(wait);
-      return { ...base, status: 'error', retryAt: now() + wait, message: 'xAI is rate limiting usage. Next try in 5 min.' };
-    }
+    if (res.status === 429) return rateLimited(base, res, 'xAI');
     if (!res.ok) return { ...base, status: 'error', message: 'xAI usage endpoint answered HTTP ' + res.status + '.' };
-    const { windows } = parseGrokUsage(await res.json());
+    const { windows } = currentLogin ? parseCursorUsage(await res.json()) : parseGrokUsage(await res.json());
     if (!windows.length) return { ...base, status: 'error', message: 'Unexpected response format (xAI may have changed the endpoint).' };
     return { ...base, plan: 'Grok Build', status: 'ok', windows };
   } catch (e) {

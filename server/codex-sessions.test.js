@@ -30,6 +30,16 @@ test('turnState follows the last task event', () => {
   assert.equal(turnState(''), 'waiting');
 });
 
+test('a long turn whose start is further back than the end that is read still counts as working', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-sess-'));
+  try {
+    const file = rollout(home, '2026-11-04', ID_A, ['task_started']);
+    fs.appendFileSync(file, JSON.stringify({ type: 'response_item', payload: { output: 'x'.repeat(300 * 1024) } }) + '\n');
+    fs.utimesSync(file, new Date(NOW - 1000), new Date(NOW - 1000));
+    assert.equal((await createCodexSessionReader({ now: () => NOW })(home))[0].state, 'busy');
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('lists recently active threads with names, folders and working state, newest first', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-sess-'));
   try {

@@ -79,13 +79,27 @@ export function hasBody(headers) {
 }
 
 /**
+ * True for a request from the computer the server runs on, also when it uses the network address of that computer. A proxy on
+ * this computer (Tailscale, Caddy, `vite --host`) hands on what other devices ask for, under the name that they used.
+ */
+export function fromThisComputer({ remoteAddress, localAddress }, headers = {}) {
+  if (headers['x-forwarded-for'] || headers.forwarded) return false;
+  const plain = (address) => String(address || '').replace(/^::ffff:/, '');
+  const loopback = (address) => address === '::1' || /^127(\.\d+){3}$/.test(address);
+  const from = plain(remoteAddress);
+  const host = normalizeHost(headers.host);
+  return loopback(from) ? host === 'localhost' || loopback(host) : from !== '' && from === plain(localAddress);
+}
+
+/**
  * Guard for mutating routes. Returns null when allowed, else { status, error }.
- * 403: ALLOW_ANY_HOST without a token, cross-site/Origin mismatch, or bad token
- *      (token = x-dashboard-token header, Authorization: Bearer, or the cookie from /?token=...).
+ * 403: ALLOW_ANY_HOST without a token, another device without a token (`local` false), cross-site/Origin mismatch, or bad
+ *      token (token = x-dashboard-token header, Authorization: Bearer, or the cookie from /?token=...).
  * 415: a body is present but Content-Type is not application/json (bodiless requests are fine).
  */
-export function guardMutation(headers, { token = '', allowAnyHost = false } = {}) {
+export function guardMutation(headers, { token = '', allowAnyHost = false, local = true } = {}) {
   if (allowAnyHost && !token) return { status: 403, error: 'Forbidden' };
+  if (!local && !token) return { status: 403, error: 'Only possible on the computer the dashboard runs on. To allow it from other devices, set DASHBOARD_TOKEN there.' };
   if (!originAllowed(headers) || !tokenOk(headers, token)) return { status: 403, error: 'Forbidden' };
   if (hasBody(headers) && !/^application\/json\s*(;|$)/i.test(String(headers['content-type'] || ''))) {
     return { status: 415, error: 'Content-Type must be application/json.' };
@@ -169,12 +183,7 @@ export function streamFile(res, file, headers, method = 'GET') {
   });
 }
 
-/** Write via temp file + rename so a crash cannot leave a truncated file. */
-export function writeFileAtomic(file, text) {
-  const tmp = file + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, text);
-  try { fs.renameSync(tmp, file); } catch (e) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } throw e; }
-}
+export { writeFileAtomic } from './sync-support.js';
 
 /** Share one in-flight promise per key. */
 export function createInflight() {

@@ -1,7 +1,7 @@
 // Run with: node --test src/lib/   (Node 22.6+ strips the TypeScript types natively; no extra dependency)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { elapsedFraction, fmtAgo, fmtDur, headroom, isIdle, levelFor, mainWindows, modelName, paceFor, windowLength } from './format.ts';
+import { bestAccount, elapsedFraction, fmtAgo, fmtDur, fmtShare, headroom, isIdle, levelFor, mainWindows, modelName, paceFor, retryNote, tightest, windowLength } from './format.ts';
 import { menuIndex, movedTooFar, tabTarget } from './keyboard.ts';
 import { mergeHistory } from './api.ts';
 import { accountReset, nextReset } from './reset.ts';
@@ -43,6 +43,43 @@ test('headroom uses the tightest main window', () => {
   const a = { windows: [{ key: 'five_hour', used: 30 }, { key: 'seven_day', used: 80 }, { key: 'seven_day_opus', used: 99 }] };
   assert.equal(headroom(a), 20);
   assert.equal(headroom({}), 0);
+  // the window that has reset says nothing about now
+  assert.equal(headroom({ windows: [{ key: 'five_hour', used: 95, expired: true }, { key: 'seven_day', used: 40 }] }), 60);
+});
+
+test('bestAccount never recommends an account whose numbers are old', () => {
+  const acc = (id, used, extra) => ({ id, status: 'ok', windows: [{ key: 'seven_day', used }], ...extra });
+  const old = acc('old', 5, { stale: true });
+  const reset = { id: 'reset', status: 'ok', windows: [{ key: 'five_hour', used: 1, expired: true }] };
+  assert.equal(bestAccount([acc('a', 60), old, reset, acc('b', 30)])?.id, 'b');
+  assert.equal(bestAccount([acc('a', 60), old]), undefined); // nothing to compare with
+  assert.equal(bestAccount([acc('a', 100), acc('b', 100)]), undefined); // no room anywhere
+});
+
+test('tightest ignores readings that are old or belong to an earlier period', () => {
+  const w = (used, extra) => ({ key: 'seven_day', used, ...extra });
+  assert.equal(tightest([
+    { status: 'ok', windows: [w(40), w(99, { expired: true })] },
+    { status: 'ok', stale: true, windows: [w(97)] },
+    { status: 'error', windows: [w(98)] },
+  ]), 40);
+  assert.equal(tightest([{ status: 'ok', stale: true, windows: [w(97)] }]), null);
+});
+
+test('retryNote says when the server asks again', () => {
+  const now = Date.now();
+  assert.equal(retryNote({ retryAt: now + 3.2 * 60e3 }, now), ' Next try in 4\u00a0min.');
+  assert.equal(retryNote({ retryAt: now - 1 }, now), '');
+  assert.equal(retryNote({}, now), '');
+});
+
+test('fmtShare never rounds an incomplete share up to 100%', () => {
+  assert.equal(fmtShare(996, 1000), '99.6%');
+  assert.equal(fmtShare(99999, 100000), '99.9%');
+  assert.equal(fmtShare(10, 10), '100%');
+  assert.equal(fmtShare(99, 100), '99%');
+  assert.equal(fmtShare(1, 40), '2.5%');
+  assert.equal(fmtShare(1, 0), '–');
 });
 
 test('paceFor', () => {
@@ -212,6 +249,25 @@ test('paceInfo: a slow week has room to spare and reports a daily allowance', ()
   assert.equal(paceInfo(pts, { ...w, used: 100 }, now).label, 'Limit reached');
 });
 
+test('the last reading before a reset does not count for the new window', () => {
+  const start = new Date(2026, 10, 11, 10, 5).getTime();
+  const now = start + 2.5 * HOUR;
+  const w = { key: 'five_hour', label: '5h', used: 6, resetsAt: new Date(start + 5 * HOUR).toISOString() };
+  const pts = [[start - 5 * 60e3, 95], [now - 10 * 60e3, 6]]; // the computer slept in between
+  const { marks, sinceLast } = checkpoints(pts, w, now);
+  assert.ok(marks.every((m) => m.used === null || m.used <= 6), JSON.stringify(marks));
+  assert.ok(sinceLast < 3);
+  assert.ok(paceInfo(pts, w, now).recentRate > 0);
+});
+
+test('time left is never shown as 60 minutes or 24 hours', () => {
+  const now = Date.now();
+  const reached = (key, ms) => paceInfo([], { key, label: key, used: 100, resetsAt: new Date(now + ms).toISOString() }, now).detail;
+  assert.equal(reached('five_hour', 2 * HOUR - 10e3), 'Resets in 2h 0m');
+  assert.equal(reached('seven_day', 3 * DAY - 60e3), 'Resets in 3d 0h');
+  assert.equal(reached('five_hour', 1.5 * HOUR), 'Resets in 1h 30m');
+});
+
 import { initials, poolLimits } from './pool.ts';
 
 test('poolLimits: one row per limit, one segment per account, pooled mean and refill', () => {
@@ -229,9 +285,24 @@ test('poolLimits: one row per limit, one segment per account, pooled mean and re
   assert.equal(session.segments.length, 3);
   assert.equal(session.segments[2].left, null); // account without a reading keeps its slot
   assert.equal(Math.round(session.left), 63);   // (26 + 100) / 2
-  assert.equal(Math.round(session.refill), 37);
+  assert.equal(Math.round(session.refill), 37); // all of it is used by the account that resets first
   assert.equal(Math.round(session.resetIn / HOUR * 10) / 10, 2.5);
   assert.equal(session.pace.label, 'Over pace'); // 37% used against a mean of 25% of the window gone: 12 points ahead
+});
+
+test('poolLimits: only current readings count, and only what resets first comes back first', () => {
+  const now = Date.now();
+  const acc = (id, used, ms, extra) => ({ id, name: id, status: 'ok', windows: [{ key: 'seven_day', label: 'Weekly', used, resetsAt: new Date(now + ms).toISOString() }], ...extra });
+  const [g] = poolLimits([acc('a', 80, HOUR), acc('b', 40, 3 * DAY), acc('old', 0, 2 * DAY, { stale: true })], () => 'claude', now);
+  const [row] = g.rows;
+  assert.equal(row.left, 40); // (20 + 60) / 2
+  assert.equal(row.refill, 40); // 80 of the 200 points
+  assert.equal(row.resetIn, HOUR);
+  assert.deepEqual(row.segments.map((s) => [s.left, s.live]), [[20, true], [60, true], [100, false]]);
+
+  // a limit that is used up stays that way until it resets, however old the reading is
+  const [full] = poolLimits([acc('a', 100, HOUR, { stale: true }), acc('b', 0, 3 * DAY)], () => 'claude', now)[0].rows;
+  assert.equal(full.left, 50);
 });
 
 test('poolLimits groups providers separately and skips expired windows; initials', () => {

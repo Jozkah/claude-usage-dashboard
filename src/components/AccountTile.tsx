@@ -28,8 +28,7 @@ const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
  * the arc in violet is what was used since the last checkpoint, and the tick is where even pacing would be.
  */
 function Ring({ w, account, now, dim }: { w: UsageWindow; account: Account; now: number; dim: boolean }) {
-  const weekly = w.key.startsWith('seven_day');
-  const hist = useHistory(account.id, w.key, weekly ? '7d' : '6h', account.fetchedAt || 0);
+  const hist = useHistory(account.id, w.key, w.key === 'five_hour' ? '6h' : '7d', account.fetchedAt || 0);
   const cp = useMemo(() => (hist.ready ? checkpoints(hist.points, w, now) : null), [hist.ready, hist.points, w, now]);
   const pace = useMemo(() => (hist.ready ? paceInfo(hist.points, w, now) : null), [hist.ready, hist.points, w, now]);
   const used = Math.max(0, Math.min(100, w.used));
@@ -94,12 +93,15 @@ interface Props {
   onContextMenu?: (e: MouseEvent<HTMLElement>) => void;
 }
 
+const PROBLEM: Record<Exclude<Account['status'], 'ok'>, string> = { no_login: 'no login', expired: 'login expired', no_seat: 'no seat in the team', error: 'can’t read usage' };
+
 /** Compact account tile for the grid view: tightest limit as one number, each limit as ten squares. */
 export function AccountTile({ account: a, now, onOpen, onContextMenu }: Props) {
   const ws = mainWindows(a).filter((w) => !w.expired);
   const tight = ws.length ? ws.reduce((m, w) => (w.used > m.used ? w : m)) : null;
   const reset = tight ? accountReset(a, tight, now) : null;
   const dim = !!a.stale;
+  const needsLogin = a.provider !== 'cursor' && ['no_login', 'expired'].includes(a.authStatus ?? a.status);
   const provider = providerOf(a);
   return (
     <div
@@ -119,12 +121,17 @@ export function AccountTile({ account: a, now, onOpen, onContextMenu }: Props) {
       </div>
 
       <div className="flex items-start justify-around gap-1 py-1">
-        {ws.length ? ws.slice(0, 2).map((w) => <Ring key={w.key} w={w} account={a} now={now} dim={dim} />) : <span className="py-5 text-[12px] text-subtle-fg">{a.status === 'ok' ? 'no reading' : 'no login'}</span>}
+        {ws.length ? ws.slice(0, 2).map((w) => <Ring key={w.key} w={w} account={a} now={now} dim={dim} />) : <span className="py-5 text-[12px] text-subtle-fg" title={a.message}>{a.status === 'ok' ? 'no reading' : PROBLEM[a.status]}</span>}
       </div>
 
       <div className="mt-auto truncate text-[11.5px] text-subtle-fg">
-        {dim ? <span className="font-medium text-warn">Not live · read {fmtAgo(now - a.fetchedAt)}</span> : reset ? <Reset at={reset.at} /> : a.provider ? a.provider : `${a.sessions?.length ?? 0} open chats`}
+        {dim ? <span className="font-medium text-warn">{needsLogin ? 'Sign in needed' : 'Not live'} · read {fmtAgo(now - a.fetchedAt)}</span> : reset ? <Reset at={reset.at} /> : a.provider ? a.provider : `${a.sessions?.length ?? 0} open chats`}
       </div>
+      {!!a.desktop?.waiting && (
+        <div className="-mt-2 truncate text-[11.5px] text-subtle-fg">
+          Desktop shows {a.desktop.waiting} change{a.desktop.waiting === 1 ? '' : 's'} after a restart
+        </div>
+      )}
     </div>
   );
 }

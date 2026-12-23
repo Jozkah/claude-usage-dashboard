@@ -13,8 +13,8 @@ type Service = 'claude' | 'codex' | 'grok' | 'cursor' | 'opencode';
 const SERVICES: Record<Service, { label: string; product: string; folder: string; dir: string; env: string; login: string }> = {
   claude: { label: 'Claude Code', product: 'Claude Code', folder: 'Claude config folder', dir: '', env: 'CLAUDE_CONFIG_DIR', login: 'claude auth login' },
   codex: { label: 'Codex (ChatGPT plan)', product: 'Codex', folder: 'Codex folder', dir: '~/.codex', env: 'CODEX_HOME', login: 'codex login' },
-  grok: { label: 'Grok Build', product: 'Grok', folder: 'Grok folder', dir: '~/.grok', env: 'GROK_HOME', login: 'grok login' },
-  cursor: { label: 'Cursor', product: 'Cursor', folder: 'Cursor folder', dir: '~/.cursor', env: 'CURSOR_API_KEY', login: '' },
+  grok: { label: 'Grok Build CLI', product: 'Grok Build CLI', folder: 'Grok CLI folder', dir: '~/.grok', env: 'GROK_HOME', login: 'grok login' },
+  cursor: { label: 'Grok Build desktop', product: 'Grok Build desktop', folder: 'Desktop app folder', dir: '~/.cursor', env: 'CURSOR_API_KEY', login: '' },
   opencode: { label: 'OpenCode Go', product: 'OpenCode', folder: 'OpenCode data folder', dir: '~/.local/share/opencode', env: 'XDG_DATA_HOME', login: 'opencode auth login' },
 };
 
@@ -41,7 +41,7 @@ export const AddAccountDialog = memo(function AddAccountDialog({ open, onClose, 
     setBusy(true);
     setError('');
     let err: string | null;
-    try { err = await addAccount(name, dir, service === 'claude' ? undefined : service, service !== 'claude' && create); }
+    try { err = await addAccount(name, dir, service === 'claude' ? undefined : service, create && service !== 'opencode'); }
     catch (ex) { err = ex instanceof Error ? ex.message : 'Could not add the account.'; }
     finally { setBusy(false); }
     if (!openRef.current) return; // dialog was closed while the request ran
@@ -74,20 +74,20 @@ export const AddAccountDialog = memo(function AddAccountDialog({ open, onClose, 
         <p className="mt-2 text-xs leading-relaxed text-muted-fg">
           {service === 'claude' ? (
             <>The folder that account logs into (its <code className="rounded bg-frame px-1">CLAUDE_CONFIG_DIR</code>).
-              Log in there once with Claude Code first. Running in Docker? Mount the folder under <code className="rounded bg-frame px-1">/accounts</code> instead.</>
+              Create a new folder here, then use the account’s sign-in button. Running in Docker? Mount the folder under <code className="rounded bg-frame px-1">/accounts</code> instead.</>
           ) : (
             service === 'cursor' ? (
-              <>Cursor keeps no login file here. Any folder works as a label (usually <code className="rounded bg-frame px-1">~/.cursor</code>); the plan is read with a Cursor API key. Start the dashboard server with <code className="rounded bg-frame px-1">CURSOR_API_KEY</code> set, or <code className="rounded bg-frame px-1">CURSOR_API_KEY_&lt;ACCOUNT_ID&gt;</code> for each extra account.</>
+              <>Grok Build desktop (formerly Cursor) sign-in does not provide a dashboard API key. This folder identifies the account (usually <code className="rounded bg-frame px-1">~/.cursor</code>). To read plan usage, start the dashboard server with <code className="rounded bg-frame px-1">CURSOR_API_KEY_&lt;ACCOUNT_ID&gt;</code> set for this account, or <code className="rounded bg-frame px-1">CURSOR_API_KEY</code> for one account.</>
             ) : (
               <>The folder {SERVICES[service].product} stores its login in (<code className="rounded bg-frame px-1">{SERVICES[service].env}</code>, usually <code className="rounded bg-frame px-1">{SERVICES[service].dir}</code>). Sign in once with <code className="rounded bg-frame px-1">{SERVICES[service].login}</code> first.</>
             )
           )}
         </p>
 
-        {service !== 'claude' && service !== 'opencode' && (
+        {service !== 'opencode' && (
           <label className="mt-3 flex items-center gap-2 text-xs text-muted-fg">
             <input type="checkbox" checked={create} onChange={(e) => setCreate(e.target.checked)} />
-            Create the folder if it does not exist (for a second {SERVICES[service].product} login, e.g. <code className="rounded bg-frame px-1">{SERVICES[service].dir}-work</code>)
+            Create the folder if it does not exist (for a separate {SERVICES[service].product} login)
           </label>
         )}
 

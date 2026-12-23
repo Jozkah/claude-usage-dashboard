@@ -58,17 +58,16 @@ test('fetches usage with the bearer token and account header', async () => {
 });
 
 test('reports expired, missing, refused, rate-limited and broken responses without throwing', async () => {
-  const expired = await fetchCodexStatus(acc(home(good(NOW / 1000 - 10))), { now: () => NOW, fetchImpl: () => { throw new Error('must not call'); } });
+  const expired = await fetchCodexStatus(acc(home(good(NOW / 1000 - 10))), { now: () => NOW, refresh: null, fetchImpl: () => { throw new Error('must not call'); } });
   assert.equal(expired.status, 'expired');
   assert.equal(expired.message, CODEX_EXPIRED_MESSAGE);
   assert.equal((await fetchCodexStatus(acc(home(null)), { now: () => NOW })).status, 'no_login');
   const run = (r) => fetchCodexStatus(acc(home(good())), { now: () => NOW, fetchImpl: r });
   assert.equal((await run(reply(401, {}))).status, 'expired');
   assert.match((await run(reply(403, {}))).message, /403/);
-  let waited = 0;
-  const limited = await fetchCodexStatus(acc(home(good())), { now: () => NOW, fetchImpl: reply(429, {}), onRateLimit: (w) => { waited = w; } });
+  const limited = await fetchCodexStatus(acc(home(good())), { now: () => NOW, fetchImpl: reply(429, {}) });
   assert.equal(limited.status, 'error');
-  assert.equal(limited.retryAt, NOW + waited);
+  assert.deepEqual(limited.limited, { retryAfterMs: 0 });
   assert.match((await run(reply(200, { rate_limit: {} }))).message, /Unexpected response/);
   assert.match((await run(async () => { throw new Error('offline'); })).message, /offline/);
 });
@@ -141,4 +140,14 @@ test('status renews an expired login, retries once on 401, and stays read-only w
   const dir3 = home(expiredAuth());
   const off = await fetchCodexStatus(acc(dir3), { now: () => NOW, refresh: null, fetchImpl: () => { throw new Error('must not call'); } });
   assert.equal(off.status, 'expired');
+});
+
+test('says whether an expired login needs a person or just a connection', async () => {
+  const run = (fetchImpl) => fetchCodexStatus(acc(home(expiredAuth())), { now: () => NOW, fetchImpl });
+  const offline = await run(async () => { throw new Error('getaddrinfo ENOTFOUND'); });
+  assert.equal(offline.status, 'error');
+  assert.match(offline.message, /could not renew the login \(getaddrinfo ENOTFOUND\)/i);
+  const refused = await run(reply(401, { error: { message: 'refresh token was already used' } }));
+  assert.equal(refused.status, 'expired');
+  assert.match(refused.message, /already used.*Sign in for usage/);
 });

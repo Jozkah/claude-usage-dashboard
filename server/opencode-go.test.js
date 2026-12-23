@@ -50,9 +50,8 @@ test('fetchOpenCodeStatus: ok, no key, second key after a 403, no Go plan, expir
     assert.deepEqual(tried, [[OPENCODE_USAGE_URL, 'Bearer a'], [OPENCODE_USAGE_URL, 'Bearer b']]);
     assert.match((await fetchOpenCodeStatus(acc, { env: {}, fetchImpl: async () => json(403, {}) })).message, /no Go subscription/);
     assert.equal((await fetchOpenCodeStatus(acc, { env: {}, fetchImpl: async () => json(401, {}) })).status, 'expired');
-    let waited = 0;
-    const limited = await fetchOpenCodeStatus(acc, { env: {}, now: () => 7, onRateLimit: (w) => { waited = w; }, fetchImpl: async () => json(429, {}) });
-    assert.equal(limited.retryAt, 7 + waited);
+    const limited = await fetchOpenCodeStatus(acc, { env: {}, fetchImpl: async () => json(429, {}) });
+    assert.deepEqual(limited.limited, { retryAfterMs: 0 });
     assert.equal((await fetchOpenCodeStatus(acc, { env: {}, fetchImpl: async () => json(200, {}) })).status, 'error');
     assert.match((await fetchOpenCodeStatus(acc, { env: {}, fetchImpl: async () => { throw new Error('offline'); } })).message, /offline/);
   } finally { fs.rmSync(d, { recursive: true, force: true }); }

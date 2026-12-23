@@ -45,11 +45,17 @@ export function AccountMenu({ account, x, y, actions, emptyHint, onClose }: Prop
     const opener = document.activeElement as HTMLElement | null;
     (root.current?.querySelector<HTMLElement>('[role="menuitem"]') ?? root.current)?.focus();
     const close = () => closeRef.current();
+    const closeOnPageScroll = (event: Event) => {
+      if (event.target instanceof Node && root.current?.contains(event.target)) return;
+      closeRef.current();
+    };
     window.addEventListener('click', close);
     window.addEventListener('blur', close);
+    window.addEventListener('scroll', closeOnPageScroll, true);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('blur', close);
+      window.removeEventListener('scroll', closeOnPageScroll, true);
       if (opener && document.contains(opener)) opener.focus();
     };
   }, []);

@@ -1,490 +1,552 @@
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
-import { listBackups } from './sync-support.js';
-import { syncDesktopSessionRecords, syncDesktopSessionRecordsMany, repairEmptyDesktopSessionRecords, repairStaleDesktopSessionRecords, alignDesktopSessionBranches, findWindowsDesktopProfiles, reconcileWorkSessionRecords, sessionLeaves, checkedOutBranch } from './desktop-chat-sync.js';
+import { listBackups, saveState } from './sync-support.js';
+import { syncDesktopChats } from './desktop-chat-sync.js';
 
-// Keep sync state out of the real home folder.
-const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-state-'));
-process.env.DASHBOARD_SYNC_STATE_DIR = stateDir;
-test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+const MINUTE = 60_000;
+const CLI = { a: '0a000000-0000-4000-8000-00000000000a', b: '0b000000-0000-4000-8000-00000000000b', c: '0c000000-0000-4000-8000-00000000000c' };
+const CHAT = '11111111-1111-4111-8111-111111111111';
 
-function twoProfiles(prefix) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const personal = path.join(root, 'personal');
-  const work = path.join(root, 'work');
-  const p = path.join(personal, 'claude-code-sessions', 'account', 'device');
-  const w = path.join(work, 'claude-code-sessions', 'account', 'device');
-  fs.mkdirSync(p, { recursive: true });
-  fs.mkdirSync(w, { recursive: true });
-  return { root, personal, work, p, w };
+/** Desktop profiles in a temporary folder. Times are given in minutes on a made-up clock that starts at `start`. */
+function setup(ids = ['personal', 'work', 'third']) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-chat-sync-'));
+  const stateDir = path.join(root, 'state');
+  const profiles = Object.fromEntries(ids.map((id) => [id, path.join(root, id)]));
+  const leaf = (id) => path.join(profiles[id], 'claude-code-sessions', `${id}-account`, 'org');
+  for (const id of ids) fs.mkdirSync(leaf(id), { recursive: true });
+  const start = Date.parse('2026-12-01T08:00:00Z');
+  const at = (minutes) => start + minutes * MINUTE;
+  const file = (id, chat = CHAT) => path.join(leaf(id), `local_${chat}.json`);
+  let clock = 0;
+  const stamp = (target) => fs.utimesSync(target, new Date(at(clock)), new Date(at(clock)));
+  const world = {
+    root, stateDir, profiles, leaf, file, at,
+    open: /** @type {Record<string, number>} */ ({}), // profile -> minute its window was started
+    get clock() { return clock; },
+    set clock(minutes) { clock = minutes; },
+    /** Writes a record the way a Desktop window does. */
+    save(id, record, chat = CHAT) {
+      fs.writeFileSync(file(id, chat), typeof record === 'string' ? record : JSON.stringify({ sessionId: `local_${chat}`, ...record }));
+      stamp(file(id, chat));
+    },
+    read: (id, chat = CHAT) => JSON.parse(fs.readFileSync(file(id, chat), 'utf8')),
+    has: (id, chat = CHAT) => fs.existsSync(file(id, chat)),
+    /** Deletes a chat the way Desktop does: the record goes, a marker with the time stays. */
+    remove(id, chat = CHAT) {
+      fs.rmSync(file(id, chat));
+      fs.writeFileSync(path.join(leaf(id), `deleted_${chat}`), String(at(clock)));
+    },
+    sync(options = {}) {
+      const before = new Map();
+      for (const id of ids) for (const name of fs.readdirSync(leaf(id))) before.set(path.join(leaf(id), name), fs.statSync(path.join(leaf(id), name)).mtimeMs);
+      const result = syncDesktopChats(profiles, { stateDir, now: () => at(clock), errors: [],
+        startedAt: Object.fromEntries(ids.map((id) => [id, world.open[id] === undefined ? null : at(world.open[id])])), ...options });
+      // What the sync wrote carries the real time; put it on the made-up clock.
+      for (const id of ids) for (const name of fs.readdirSync(leaf(id))) {
+        const target = path.join(leaf(id), name);
+        if (before.get(target) !== fs.statSync(target).mtimeMs) stamp(target);
+      }
+      return result;
+    },
+    trash() { try { return fs.readdirSync(path.join(stateDir, 'trash', 'chat-pointers')).length; } catch { return 0; } },
+  };
+  return world;
 }
 
-test('does not copy back a pointer deleted in one profile', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-deleted-');
-  try {
-    fs.writeFileSync(path.join(p, 'local_abc.json'), '{"title":"a"}');
-    assert.equal(syncDesktopSessionRecords(personal, work).toWork, 1);
-    fs.rmSync(path.join(w, 'local_abc.json'));
-    assert.equal(syncDesktopSessionRecords(personal, work).toWork, 0);
-    assert.equal(fs.existsSync(path.join(w, 'local_abc.json')), false);
-    fs.writeFileSync(path.join(p, 'local_def.json'), '{"title":"new"}');
-    assert.equal(syncDesktopSessionRecords(personal, work).toWork, 1);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+function scenario(name, run, ids) {
+  test(name, () => {
+    const world = setup(ids);
+    try { run(world); }
+    finally { mock.restoreAll(); fs.rmSync(world.root, { recursive: true, force: true }); }
+  });
+}
+
+const turns = (count, minute, extra = {}) => ({ cliSessionId: CLI.a, title: 'Chat', completedTurns: count, lastActivityAt: Date.parse('2026-12-01T08:00:00Z') + minute * MINUTE, ...extra });
+
+scenario('when another account signs in to a profile, it gets all chats and the old account keeps its own', (w) => {
+  w.save('personal', turns(1, 0));
+  w.clock = 1;
+  w.sync();
+  fs.writeFileSync(path.join(w.profiles.work, 'config.json'), JSON.stringify({ lastKnownAccountUuid: 'new-account', lastActiveOrgUuid: 'new-org' }));
+  const before = fs.readFileSync(w.file('work'), 'utf8');
+  w.save('personal', turns(2, 5, { title: 'Later' }));
+  w.clock = 10;
+  assert.deepEqual(w.sync().copied, { personal: 0, work: 1, third: 0 });
+  const copy = path.join(w.profiles.work, 'claude-code-sessions', 'new-account', 'new-org', `local_${CHAT}.json`);
+  assert.equal(JSON.parse(fs.readFileSync(copy, 'utf8')).title, 'Later');
+  assert.equal(fs.readFileSync(w.file('work'), 'utf8'), before);
 });
 
-test('respects minAgeMs and picks the active session folder among several', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-leaves-');
-  try {
-    fs.writeFileSync(path.join(p, 'local_abc.json'), '{}');
-    assert.equal(syncDesktopSessionRecords(personal, work, { minAgeMs: 60000 }).toWork, 0);
-    const other = path.join(work, 'claude-code-sessions', 'other-account', 'device');
-    fs.mkdirSync(other, { recursive: true });
-    fs.writeFileSync(path.join(other, 'local_old.json'), '{}');
-    fs.utimesSync(path.join(other, 'local_old.json'), new Date(1000), new Date(1000));
-    fs.writeFileSync(path.join(w, 'local_ee.json'), '{}');
-    assert.equal(sessionLeaves(work), w);
-    assert.throws(() => sessionLeaves(path.join(root, 'nope')), /No local Desktop session folder/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('a new chat reaches every other account, without the connectors of the account that started it', (w) => {
+  w.save('personal', turns(1, 0, { permissionMode: 'plan', forkedFromSessionId: 'local_parent', remoteMcpServersConfig: [{ name: 'mail' }],
+    enabledMcpTools: { x: true }, remoteControlUserEnabled: true, bridgeSessionIds: ['b'], pinCopyId: 'pin' }));
+  w.clock = 1;
+  const result = w.sync();
+  assert.deepEqual(result.copied, { personal: 0, work: 1, third: 1 });
+  for (const id of ['work', 'third']) {
+    assert.deepEqual(w.read(id), { sessionId: `local_${CHAT}`, ...turns(1, 0), permissionMode: 'plan', forkedFromSessionId: 'local_parent' });
+  }
+  w.clock = 5;
+  const again = w.sync();
+  assert.deepEqual([again.copied, again.updated], [{ personal: 0, work: 0, third: 0 }, { personal: 0, work: 0, third: 0 }]);
 });
 
-test('repair never overwrites when lastActivityAt is missing', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-nan-');
-  try {
-    const name = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b.json';
-    const id = name.slice(0, -5);
-    fs.writeFileSync(path.join(p, name), JSON.stringify({ sessionId: id,
-      cliSessionId: '26e615d1-a096-4913-ad43-707fa222f5eb', completedTurns: 4 }));
-    fs.writeFileSync(path.join(w, name), JSON.stringify({ sessionId: id, lastActivityAt: 100 }));
-    assert.equal(repairEmptyDesktopSessionRecords(personal, work), 0);
-    assert.equal(repairStaleDesktopSessionRecords(personal, work), 0);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('a chat is copied once it has a conversation', (w) => {
+  w.save('personal', { title: 'New chat' });
+  w.clock = 1;
+  assert.equal(w.sync().copied.work, 0); // an open window would never look at the finished record
+  w.save('personal', turns(1, 1));
+  assert.equal(w.sync().copied.work, 1);
 });
 
-test('reconcile keeps going after a bad file and reports the error', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-isolate-');
-  try {
-    fs.writeFileSync(path.join(p, 'local_aaa.json'), '{"completedTurns":1}');
-    fs.mkdirSync(path.join(w, 'local_aaa.json')); // unreadable as a file (EISDIR)
-    fs.writeFileSync(path.join(p, 'local_bbb.json'), '{"isArchived":true}');
-    fs.writeFileSync(path.join(w, 'local_bbb.json'), '{"isArchived":false}');
-    const errors = [];
-    assert.equal(reconcileWorkSessionRecords(personal, work, { errors }), 1);
-    assert.equal(errors.length, 1);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(w, 'local_bbb.json'), 'utf8')).isArchived, true);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('the copy with the latest activity replaces the others, which keep the connectors of their account', (w) => {
+  w.save('personal', turns(3, 0, { remoteMcpServersConfig: ['personal'], error: 'limit reached', lastFocusedAt: w.at(9) }));
+  w.save('work', turns(5, 8, { remoteMcpServersConfig: ['work'], lastAssistantUuid: 'latest', model: 'new', lastFocusedAt: w.at(8) }));
+  w.save('third', turns(9, 4)); // more turns, but older
+  w.clock = 10;
+  assert.deepEqual(w.sync().updated, { personal: 1, work: 0, third: 1 });
+  assert.deepEqual(w.read('personal'), { sessionId: `local_${CHAT}`, ...turns(5, 8), lastAssistantUuid: 'latest', model: 'new',
+    remoteMcpServersConfig: ['personal'], lastFocusedAt: w.at(9) });
+  assert.deepEqual(w.read('work').remoteMcpServersConfig, ['work']);
+  assert.equal(w.read('third').completedTurns, 5);
+  assert.equal(w.read('third').remoteMcpServersConfig, undefined);
 });
 
-test('reads the checked-out branch without git, including linked worktrees', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-desktop-head-'));
-  try {
-    const main = path.join(root, 'main');
-    fs.mkdirSync(path.join(main, '.git', 'worktrees', 'wt'), { recursive: true });
-    fs.writeFileSync(path.join(main, '.git', 'HEAD'), 'ref: refs/heads/main\n');
-    fs.writeFileSync(path.join(main, '.git', 'worktrees', 'wt', 'HEAD'), 'ref: refs/heads/feature/x\n');
-    const linked = path.join(root, 'linked', 'sub');
-    fs.mkdirSync(linked, { recursive: true });
-    fs.writeFileSync(path.join(root, 'linked', '.git'), `gitdir: ${path.join(main, '.git', 'worktrees', 'wt')}\n`);
-    assert.equal(checkedOutBranch(main), 'main');
-    assert.equal(checkedOutBranch(linked), 'feature/x');
-    fs.writeFileSync(path.join(main, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n');
-    assert.equal(checkedOutBranch(main), null);
-    assert.equal(checkedOutBranch(path.join(root, 'missing')), null);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('a record without an activity time never overwrites another one', (w) => {
+  w.save('personal', { cliSessionId: CLI.a, completedTurns: 4 });
+  w.save('work', { lastActivityAt: w.at(0), title: 'Work' });
+  w.clock = 5;
+  w.sync();
+  assert.equal(w.read('work').cliSessionId, undefined);
+  assert.equal(w.read('personal').lastActivityAt, undefined);
+}, ['personal', 'work']);
+
+scenario('an empty record is filled from the full one, but never the other way round', (w) => {
+  w.save('personal', turns(380, 2));
+  w.save('work', { lastActivityAt: w.at(1), title: 'Chat' });
+  w.save('third', { lastActivityAt: w.at(3), title: 'Chat' }); // newer, yet without any conversation
+  w.clock = 5;
+  w.sync();
+  assert.equal(w.read('personal').completedTurns, 380);
+  assert.equal(w.read('work').completedTurns, 380);
 });
 
-test('reports a clear error when the Packages folder is missing', { skip: process.platform !== 'win32' && 'Claude Desktop profiles exist on Windows only' }, () => {
-  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-no-packages-'));
-  try {
-    assert.throws(() => findWindowsDesktopProfiles(local), /packages folder not found/);
-  } finally { fs.rmSync(local, { recursive: true, force: true }); }
+scenario('marks of a running turn stay with the window that runs it', (w) => {
+  w.save('personal', turns(2, 0));
+  w.save('work', turns(1, -5, { turnOpenAt: 1, interruptedByAppCrash: true }));
+  w.save('third', turns(3, 1, { turnOpenAt: 2, turnOpenFor: 'x', stoppedLoopsEndAt: 3, queuedSideSessionNotes: [{}] }));
+  w.clock = 5;
+  w.sync();
+  // Desktop continues such a turn by itself when it loads the record, so a second window would run the chat again.
+  for (const id of ['personal', 'work']) assert.deepEqual(w.read(id), { sessionId: `local_${CHAT}`, ...turns(3, 1) });
+  assert.equal(w.read('third').turnOpenAt, 2);
 });
 
-test('copies nested parent and child records across three profiles', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-three-profiles-'));
-  try {
-    const profiles = Object.fromEntries(['personal', 'work', 'third'].map((name) => {
-      const folder = path.join(root, name);
-      fs.mkdirSync(path.join(folder, 'claude-code-sessions', name, 'device'), { recursive: true });
-      return [name, folder];
-    }));
-    const leaf = (name) => path.join(profiles[name], 'claude-code-sessions', name, 'device');
-    const parent = 'local_11111111-1111-4111-8111-111111111111';
-    const child = 'local_22222222-2222-4222-8222-222222222222';
-    fs.writeFileSync(path.join(leaf('personal'), `${parent}.json`), JSON.stringify({
-      sessionId: parent, title: 'Parent', completedTurns: 2,
-    }));
-    fs.writeFileSync(path.join(leaf('third'), `${child}.json`), JSON.stringify({
-      sessionId: child, forkedFromSessionId: parent, title: 'Child', completedTurns: 1,
-    }));
-    const result = syncDesktopSessionRecordsMany(profiles);
-    assert.equal(result.copied.work, 2);
-    assert.equal(result.copied.personal, 1);
-    assert.equal(result.copied.third, 1);
-    for (const name of Object.keys(profiles)) {
-      const childRecord = JSON.parse(fs.readFileSync(path.join(leaf(name), `${child}.json`)));
-      assert.equal(childRecord.forkedFromSessionId, parent);
-      assert.ok(fs.existsSync(path.join(leaf(name), `${parent}.json`)));
-    }
-    assert.deepEqual(syncDesktopSessionRecordsMany(profiles).copied,
-      { personal: 0, work: 0, third: 0 });
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('a rename in any account reaches all others and stays', (w) => {
+  for (const id of ['personal', 'work', 'third']) w.save(id, turns(1, 0, { title: id === 'personal' ? 'Mine' : 'Other' }));
+  w.clock = 5;
+  w.sync(); // nothing tells which name is newer: the main account wins
+  for (const id of ['personal', 'work', 'third']) assert.equal(w.read(id).title, 'Mine');
+  w.save('work', { ...w.read('work'), title: 'Renamed', titleSource: 'user', titleSetAtMs: w.at(5) });
+  w.clock = 10;
+  w.save('personal', w.read('personal')); // saved later, but not renamed
+  w.sync();
+  w.clock = 15;
+  w.sync();
+  for (const id of ['personal', 'work', 'third']) assert.deepEqual([w.read(id).title, w.read(id).titleSetAtMs], ['Renamed', w.at(5)]);
 });
 
-test('repairs newer full transcript pointer into closed Personal profile without losing backup', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-desktop-stale-'));
-  try {
-    const personal = path.join(root, 'personal');
-    const work = path.join(root, 'work');
-    const p = path.join(personal, 'claude-code-sessions', 'account', 'device');
-    const w = path.join(work, 'claude-code-sessions', 'account', 'device');
-    fs.mkdirSync(p, { recursive: true });
-    fs.mkdirSync(w, { recursive: true });
-    const name = 'local_bbaebc38-b69e-41f0-9a7a-68a45133298d.json';
-    const sessionId = name.slice(0, -5);
-    const older = { sessionId, cliSessionId: 'f06a3779-e1f5-4b3d-bb34-7dd745e0e247',
-      title: 'Bot HZ.exe security testing', completedTurns: 0, lastActivityAt: 100 };
-    const newer = { sessionId, cliSessionId: '5603d0eb-a1d3-4483-8108-a10b1afd7fbf',
-      title: older.title, completedTurns: 85, lastActivityAt: 200 };
-    fs.writeFileSync(path.join(p, name), JSON.stringify(older));
-    fs.writeFileSync(path.join(w, name), JSON.stringify(newer));
-    assert.equal(repairStaleDesktopSessionRecords(personal, work, { targetProfile: 'personal' }), 1);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(p, name), 'utf8')), newer);
-    assert.equal(repairStaleDesktopSessionRecords(personal, work, { targetProfile: 'personal' }), 0);
-    assert.equal(listBackups(path.join(p, name), 'stale').length, 1);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('names agreed by the previous version of the sync are respected', (w) => {
+  saveState(w.stateDir, 'label-titles', { [CLI.a]: 'Old name' });
+  w.save('personal', turns(1, 0, { title: 'Old name' }));
+  w.save('work', turns(1, 0, { title: 'New name' }));
+  w.clock = 5;
+  w.sync();
+  assert.equal(w.read('personal').title, 'New name');
+}, ['personal', 'work']);
+
+scenario('a name that Desktop has replaced since never wins over its successor', (w) => {
+  // The first name is made from the first words; Desktop lists it in `previousTitles` once it has found a better one.
+  w.save('personal', turns(1, 0, { title: 'Can you please look' }));
+  w.save('work', turns(9, 2, { title: 'Can you please look', previousTitles: ['Can you please look'] })); // put back by the previous version of this sync
+  w.save('third', turns(9, 2, { title: 'Crash on start', previousTitles: ['Can you please look'] }));
+  w.clock = 5;
+  w.sync();
+  for (const id of ['personal', 'work', 'third']) assert.equal(w.read(id).title, 'Crash on start');
+  w.clock = 10;
+  w.save('work', turns(10, 9, { title: 'Can you please look' }));
+  w.clock = 12;
+  w.sync();
+  for (const id of ['personal', 'work', 'third']) assert.deepEqual([w.read(id).title, w.read(id).completedTurns], ['Crash on start', 10]);
 });
 
-test('closed profile can follow a newer continuation with a different transcript id', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-continuation-');
-  try {
-    const name = 'local_123abc.json';
-    const old = { sessionId: 'local_123abc', cliSessionId: 'f06a3779-e1f5-4b3d-bb34-7dd745e0e247',
-      title: 'Shared chat', completedTurns: 29, lastActivityAt: 100 };
-    const current = { ...old, cliSessionId: '5603d0eb-a1d3-4483-8108-a10b1afd7fbf',
-      completedTurns: 57, lastActivityAt: 200 };
-    fs.writeFileSync(path.join(p, name), JSON.stringify(current));
-    fs.writeFileSync(path.join(w, name), JSON.stringify(old));
-    assert.equal(repairStaleDesktopSessionRecords(personal, work), 0);
-    assert.equal(repairStaleDesktopSessionRecords(personal, work,
-      { targetProfile: 'work', preferLatestTranscript: true }), 1);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w, name), 'utf8')), current);
-    assert.equal(listBackups(path.join(w, name), 'stale').length, 1);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('the first round keeps stars and archived chats of every account', (w) => {
+  w.save('personal', turns(1, 0));
+  w.save('work', turns(1, 0, { isStarred: true, isArchived: true })); // older versions of Desktop did not note the time
+  w.clock = 5;
+  w.sync();
+  assert.deepEqual([w.read('personal').isStarred, w.read('personal').isArchived], [true, true]);
+}, ['personal', 'work']);
+
+scenario('an automatic name does not replace one the person chose', (w) => {
+  for (const id of ['personal', 'work']) w.save(id, turns(1, 0, { title: 'Auto' }));
+  w.clock = 5;
+  w.sync();
+  w.save('personal', { ...w.read('personal'), title: 'Chosen', titleSource: 'user', titleSetAtMs: w.at(5) });
+  w.save('work', turns(4, 6, { title: 'Auto, four turns later' }));
+  w.clock = 10;
+  w.sync();
+  for (const id of ['personal', 'work']) assert.deepEqual([w.read(id).title, w.read(id).completedTurns], ['Chosen', 4]);
+}, ['personal', 'work']);
+
+scenario('an open window that still shows the old state does not undo changes made elsewhere', (w) => {
+  for (const id of ['personal', 'work']) w.save(id, turns(1, 0, { isStarred: false }));
+  w.clock = 5;
+  w.sync();
+  w.open.work = 6;
+  w.clock = 10;
+  const inWorkMemory = w.read('work');
+  w.save('personal', turns(3, 9, { title: 'Renamed', isStarred: true }));
+  w.clock = 11;
+  w.sync();
+  assert.equal(w.read('work').title, 'Renamed'); // ready for the next start of that window
+  // Work never re-reads the file. Looking at the chat makes it save what it has in memory.
+  w.clock = 20;
+  w.save('work', { ...inWorkMemory, lastFocusedAt: w.at(20) });
+  w.clock = 22;
+  w.sync();
+  for (const id of ['personal', 'work']) assert.deepEqual([w.read(id).title, w.read(id).isStarred, w.read(id).completedTurns], ['Renamed', true, 3]);
+  // A real change made in that window counts.
+  w.clock = 30;
+  w.save('work', { ...inWorkMemory, title: 'Named in Work' });
+  w.clock = 32;
+  w.sync();
+  for (const id of ['personal', 'work']) assert.deepEqual([w.read(id).title, w.read(id).isStarred], ['Named in Work', true]);
+  // After a restart the window holds the current state, so going back to an old value is a change like any other.
+  w.open.work = 40;
+  w.clock = 45;
+  w.sync();
+  w.save('work', { ...w.read('work'), isStarred: false });
+  w.clock = 47;
+  w.sync();
+  assert.equal(w.read('personal').isStarred, false);
+}, ['personal', 'work']);
+
+scenario('a choice made and taken back in a window that did not know the others counts', (w) => {
+  for (const id of ['personal', 'work']) w.save(id, turns(1, 0, { isStarred: false }));
+  w.clock = 5;
+  w.sync();
+  w.open.work = 5;
+  const inWorkMemory = w.read('work');
+  w.clock = 10;
+  w.save('personal', { ...w.read('personal'), isStarred: true });
+  w.clock = 12;
+  w.sync();
+  for (const isStarred of [true, false]) { // Work shows it without a star: one click sets it, the next one removes it
+    w.clock += 5;
+    w.save('work', { ...inWorkMemory, isStarred });
+    w.clock += 2;
+    w.sync();
+  }
+  assert.deepEqual([w.read('personal').isStarred, w.read('work').isStarred], [false, false]);
+}, ['personal', 'work']);
+
+scenario('the latest archive decision wins, unless the chat was continued after it', (w) => {
+  w.save('personal', turns(1, 0, { isArchived: false }));
+  w.save('work', turns(1, 0, { isArchived: true, archiveSetAtMs: w.at(3) }));
+  w.save('third', turns(1, 0, { isArchived: false, archiveSetAtMs: w.at(1) }));
+  w.clock = 5;
+  w.sync();
+  for (const id of ['personal', 'work', 'third']) assert.equal(w.read(id).isArchived, true);
+  w.save('third', { ...w.read('third'), isArchived: false, archiveSetAtMs: w.at(6), autoArchiveExempt: true });
+  w.clock = 8;
+  w.sync();
+  for (const id of ['personal', 'work', 'third']) assert.deepEqual([w.read(id).isArchived, w.read(id).autoArchiveExempt], [false, true]);
+  // Archived in one account while another one goes on with it: a running chat must not disappear.
+  w.save('work', { ...w.read('work'), isArchived: true, archiveSetAtMs: w.at(9) });
+  w.save('personal', { ...w.read('personal'), ...turns(2, 10) });
+  w.clock = 12;
+  w.sync();
+  for (const id of ['personal', 'work', 'third']) assert.deepEqual([w.read(id).isArchived, w.read(id).completedTurns], [false, 2]);
 });
 
-test('closed Work profile follows Personal archive state and newer turns', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-work-reconcile-'));
-  try {
-    const personal = path.join(root, 'personal');
-    const work = path.join(root, 'work');
-    const p = path.join(personal, 'claude-code-sessions', 'account', 'device');
-    const w = path.join(work, 'claude-code-sessions', 'account', 'device');
-    fs.mkdirSync(p, { recursive: true });
-    fs.mkdirSync(w, { recursive: true });
-    const name = 'local_123abc.json';
-    fs.writeFileSync(path.join(p, name), JSON.stringify({ title: 'Same chat', isArchived: false,
-      completedTurns: 5, lastActivityAt: 500, lastAssistantUuid: 'latest' }));
-    fs.writeFileSync(path.join(w, name), JSON.stringify({ title: 'Same chat', isArchived: true,
-      completedTurns: 3, lastActivityAt: 300, workOnly: 'kept' }));
-    assert.equal(reconcileWorkSessionRecords(personal, work), 1);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w, name), 'utf8')),
-      { title: 'Same chat', isArchived: false, completedTurns: 5, lastActivityAt: 500,
-        workOnly: 'kept', lastAssistantUuid: 'latest' });
-    assert.equal(reconcileWorkSessionRecords(personal, work), 0);
-    assert.equal(listBackups(path.join(w, name), 'reconcile').length, 1);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('a chat deleted in one account goes to the trash everywhere and does not come back', (w) => {
+  for (const id of ['personal', 'work', 'third']) w.save(id, turns(1, 0));
+  w.clock = 5;
+  w.sync();
+  w.open.third = 1;
+  const inThirdMemory = w.read('third');
+  w.remove('work');
+  w.clock = 6;
+  assert.equal(w.sync().deleted, 2);
+  assert.deepEqual(['personal', 'work', 'third'].map((id) => w.has(id)), [false, false, false]);
+  assert.equal(w.trash(), 2);
+  w.clock = 10;
+  w.save('third', { ...inThirdMemory, lastFocusedAt: w.at(10) }); // still listed in that open window
+  w.clock = 12;
+  w.sync();
+  assert.deepEqual(['personal', 'work', 'third'].map((id) => w.has(id)), [false, false, false]);
 });
 
-test('discovers migrated Personal profile and existing Work profile', { skip: process.platform !== 'win32' && 'Claude Desktop profiles exist on Windows only' }, () => {
-  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-profile-paths-'));
-  try {
-    const root = path.join(local, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache');
-    const personal = path.join(local, 'Claude-Data', 'claude_pzs8sxrjxfjjc');
-    const work = path.join(root, 'Local', 'ClaudeProfiles', 'Work');
-    fs.mkdirSync(path.join(root, 'Roaming', 'Claude', 'claude-code-sessions'), { recursive: true });
-    fs.mkdirSync(path.join(personal, 'claude-code-sessions'), { recursive: true });
-    fs.mkdirSync(path.join(work, 'claude-code-sessions'), { recursive: true });
-    assert.deepEqual(findWindowsDesktopProfiles(local), { personal, work });
-  } finally { fs.rmSync(local, { recursive: true, force: true }); }
+scenario('a chat continued after another account deleted it stays, but not in the account that deleted it', (w) => {
+  for (const id of ['personal', 'work', 'third']) w.save(id, turns(1, 0));
+  w.clock = 5;
+  w.sync();
+  w.remove('work');
+  w.save('personal', turns(2, 6));
+  w.clock = 8;
+  assert.equal(w.sync().deleted, 0);
+  assert.deepEqual([w.read('personal').completedTurns, w.has('work'), w.read('third').completedTurns], [2, false, 2]);
 });
 
-test('discovers additional isolated Desktop profiles', { skip: process.platform !== 'win32' && 'Claude Desktop profiles exist on Windows only' }, () => {
-  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-extra-profile-'));
-  try {
-    const root = path.join(local, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache');
-    const personal = path.join(local, 'Claude-Data', 'claude_pzs8sxrjxfjjc');
-    const work = path.join(root, 'Local', 'ClaudeProfiles', 'Work');
-    const third = path.join(local, 'ClaudeProfiles', 'Third');
-    for (const profile of [personal, work, third]) {
-      fs.mkdirSync(path.join(profile, 'claude-code-sessions'), { recursive: true });
-    }
-    fs.mkdirSync(path.join(third, 'claude-code-sessions', 'third-account', 'device'), { recursive: true });
-    assert.deepEqual(findWindowsDesktopProfiles(local), { personal, work, third });
-  } finally { fs.rmSync(local, { recursive: true, force: true }); }
+scenario('a record that vanished without being deleted by the person is restored', (w) => {
+  for (const id of ['personal', 'work', 'third']) w.save(id, turns(1, 0));
+  w.clock = 5;
+  w.sync();
+  fs.rmSync(w.file('work'));
+  w.clock = 6;
+  const result = w.sync();
+  assert.deepEqual([result.deleted, result.copied.work, w.has('work')], [0, 1, true]);
 });
 
-test('discovers a newly signed-in profile without requiring a Work profile', { skip: process.platform !== 'win32' && 'Claude Desktop profiles exist on Windows only' }, () => {
-  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-new-profile-'));
-  try {
-    const personal = path.join(local, 'Claude-Data', 'claude_pzs8sxrjxfjjc');
-    const work2 = path.join(local, 'ClaudeProfiles', 'Work2');
-    fs.mkdirSync(path.join(local, 'Packages', 'Claude_pzs8sxrjxfjjc', 'LocalCache'), { recursive: true });
-    fs.mkdirSync(path.join(personal, 'claude-code-sessions'), { recursive: true });
-    fs.mkdirSync(path.join(work2, 'claude-code-sessions', 'account', 'device'), { recursive: true });
-    assert.deepEqual(findWindowsDesktopProfiles(local), { personal, work2 });
-  } finally { fs.rmSync(local, { recursive: true, force: true }); }
+scenario('a damaged record is replaced from a good copy, also while its window is open', (w) => {
+  w.save('personal', '\0'.repeat(64));
+  w.save('work', turns(8, 0, { remoteMcpServersConfig: ['work'] }));
+  w.open.personal = -10;
+  w.clock = 5;
+  assert.equal(w.sync().updated.personal, 1);
+  assert.deepEqual(w.read('personal'), { sessionId: `local_${CHAT}`, ...turns(8, 0) });
+  assert.equal(listBackups(w.file('personal'), 'damaged', { stateDir: w.stateDir }).length, 1);
+}, ['personal', 'work']);
+
+scenario('one unreadable record is reported and does not stop the others', (w) => {
+  const other = '22222222-2222-4222-8222-222222222222';
+  fs.mkdirSync(w.file('work')); // reading a folder fails
+  w.save('personal', turns(1, 0));
+  w.save('personal', turns(1, 0, { cliSessionId: CLI.b }), other);
+  w.clock = 5;
+  const errors = [];
+  w.sync({ errors });
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].file, w.file('work'));
+  assert.ok(w.has('work', other));
+}, ['personal', 'work']);
+
+scenario('two different transcripts of one chat are both kept', (w) => {
+  w.save('personal', turns(8, 5, { cliSessionId: CLI.b, title: 'Dashboard' }));
+  for (const id of ['work', 'third']) w.save(id, turns(12, 0, { title: 'Dashboard' }));
+  w.clock = 10;
+  assert.equal(w.sync().branches, 1);
+  w.clock = 15;
+  w.sync();
+  for (const id of ['personal', 'work', 'third']) {
+    assert.equal(w.read(id).cliSessionId, CLI.b);
+    const branch = w.read(id, CLI.a);
+    assert.deepEqual([branch.sessionId, branch.cliSessionId, branch.completedTurns, branch.title], [`local_${CLI.a}`, CLI.a, 12, 'Dashboard (work branch)']);
+  }
+  assert.equal(listBackups(w.file('work'), 'sync', { stateDir: w.stateDir }).length, 1);
+  w.clock = 20;
+  const again = w.sync();
+  assert.deepEqual([again.branches, again.updated], [0, { personal: 0, work: 0, third: 0 }]);
+  // Deleted by the person, then an open window writes its old state once more: the copy does not come back.
+  for (const id of ['personal', 'work', 'third']) w.remove(id, CLI.a);
+  w.clock = 25;
+  w.save('work', turns(12, 0, { title: 'Dashboard' }));
+  w.clock = 30;
+  assert.equal(w.sync().branches, 0);
+  assert.equal(w.has('work', CLI.a), false);
 });
 
-test('copies missing Desktop records both ways and preserves existing records', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-desktop-sync-'));
-  try {
-    const personal = path.join(root, 'personal');
-    const work = path.join(root, 'work');
-    const p = path.join(personal, 'claude-code-sessions', 'personal-account', 'device');
-    const w = path.join(work, 'claude-code-sessions', 'work-account', 'device');
-    fs.mkdirSync(p, { recursive: true });
-    fs.mkdirSync(w, { recursive: true });
-    fs.writeFileSync(path.join(p, 'local_abc.json'), '{"title":"personal"}');
-    fs.writeFileSync(path.join(w, 'local_def.json'), '{"title":"work"}');
-    assert.deepEqual(syncDesktopSessionRecords(personal, work), { toWork: 1, toPersonal: 1, conflicts: 0, deleted: 0 });
-    assert.equal(fs.readFileSync(path.join(w, 'local_abc.json'), 'utf8'), '{"title":"personal"}');
-    assert.equal(fs.readFileSync(path.join(p, 'local_def.json'), 'utf8'), '{"title":"work"}');
-    fs.writeFileSync(path.join(w, 'local_123abc.json'), '{"title":"new work session"}');
-    assert.deepEqual(syncDesktopSessionRecords(personal, work), { toWork: 0, toPersonal: 1, conflicts: 0, deleted: 0 });
-    assert.equal(fs.readFileSync(path.join(p, 'local_123abc.json'), 'utf8'), '{"title":"new work session"}');
-    fs.writeFileSync(path.join(p, 'local_abc.json'), '{"title":"changed"}');
-    assert.deepEqual(syncDesktopSessionRecords(personal, work), { toWork: 0, toPersonal: 0, conflicts: 1, deleted: 0 });
-    assert.equal(fs.readFileSync(path.join(w, 'local_abc.json'), 'utf8'), '{"title":"personal"}');
-    fs.writeFileSync(path.join(p, 'local_bad.json'), '{"title":');
-    assert.deepEqual(syncDesktopSessionRecords(personal, work), { toWork: 0, toPersonal: 0, conflicts: 1, deleted: 0 });
-    assert.equal(fs.existsSync(path.join(w, 'local_bad.json')), false);
-    assert.equal(fs.readdirSync(w).some((name) => name.startsWith('.sync-')), false);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('a chat that simply went on in a new transcript gets no extra copy', (w) => {
+  w.save('personal', turns(57, 5, { cliSessionId: CLI.b, priorCliSessionIds: [CLI.a] }));
+  w.save('work', turns(29, 0));
+  w.clock = 10;
+  assert.equal(w.sync().branches, 0);
+  assert.equal(w.read('work').cliSessionId, CLI.b);
+  assert.deepEqual(fs.readdirSync(w.leaf('work')), [`local_${CHAT}.json`]);
+}, ['personal', 'work']);
+
+scenario('a chat one account already lists under another name is not added a second time', (w) => {
+  w.save('work', turns(1, 0));
+  w.save('personal', turns(1, 0, { adoptedFromOtherSurface: true }), CLI.a); // opened there from the terminal list
+  w.clock = 5;
+  assert.deepEqual(w.sync().copied, { personal: 0, work: 0 });
+}, ['personal', 'work']);
+
+scenario('an import from the terminal is not added where the chat has gone on since', (w) => {
+  w.save('work', turns(4, 3, { cliSessionId: CLI.b, priorCliSessionIds: [CLI.a] }));
+  w.save('personal', turns(1, 0, { adoptedFrom: 'vscode' }), CLI.a);
+  w.clock = 5;
+  assert.deepEqual(w.sync().copied, { personal: 1, work: 0 });
+}, ['personal', 'work']);
+
+scenario('a window that is starting or working on the chat is left alone', (w) => {
+  for (const id of ['personal', 'work']) w.save(id, turns(1, 0));
+  w.clock = 5;
+  w.sync();
+  w.save('personal', turns(2, 6));
+  w.open.work = 6.9;
+  w.clock = 7;
+  assert.equal(w.sync().updated.work, 0); // reading its chats right now
+  w.clock = 10;
+  w.save('work', { ...w.read('work'), lastFocusedAt: w.at(10) });
+  w.clock = 10.5;
+  assert.equal(w.sync().updated.work, 0); // written half a minute ago
+  w.clock = 12;
+  assert.equal(w.sync().updated.work, 1);
+}, ['personal', 'work']);
+
+scenario('a running chat is passed on at most once a minute, a rename at once', (w) => {
+  for (const id of ['personal', 'work']) w.save(id, turns(1, 0));
+  w.clock = 5;
+  w.sync();
+  w.save('personal', turns(2, 5));
+  w.clock = 5.1;
+  assert.equal(w.sync().updated.work, 1);
+  w.save('personal', turns(3, 5.1));
+  w.clock = 5.3;
+  assert.equal(w.sync().updated.work, 0);
+  w.save('personal', turns(3, 5.1, { title: 'Renamed' }));
+  w.clock = 5.5;
+  assert.equal(w.sync().updated.work, 1);
+  assert.equal(w.read('work').title, 'Renamed');
+}, ['personal', 'work']);
+
+scenario('counts the chats an open window will only show after a restart', (w) => {
+  const other = '22222222-2222-4222-8222-222222222222';
+  for (const id of ['personal', 'work', 'third']) w.save(id, turns(1, 0));
+  w.clock = 5;
+  w.sync();
+  Object.assign(w.open, { work: 5, third: 5 });
+  w.clock = 10;
+  w.save('personal', turns(2, 9));
+  w.save('personal', turns(1, 9, { cliSessionId: CLI.b }), other);
+  w.clock = 12;
+  assert.deepEqual(w.sync().waiting, { work: 2, third: 2 });
+  w.clock = 20;
+  assert.deepEqual(w.sync().waiting, { work: 2, third: 2 });
+  w.save('third', w.read('third')); // saved by that window itself, so it knows this one
+  assert.deepEqual(w.sync().waiting, { work: 2, third: 1 });
+  w.open.work = 21; // restarted
+  w.clock = 22;
+  assert.deepEqual(w.sync().waiting, { work: 0, third: 1 });
+  delete w.open.third; // closed
+  assert.deepEqual(w.sync().waiting, { work: 0 });
 });
 
-test('live imported Desktop session is not duplicated by background sync', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-desktop-import-'));
-  try {
-    const personal = path.join(root, 'personal');
-    const work = path.join(root, 'work');
-    const p = path.join(personal, 'claude-code-sessions', 'personal-account', 'device');
-    const w = path.join(work, 'claude-code-sessions', 'work-account', 'device');
-    fs.mkdirSync(p, { recursive: true });
-    fs.mkdirSync(w, { recursive: true });
-    fs.writeFileSync(path.join(w, 'local_original.json'), JSON.stringify({ cliSessionId: 'abc-123' }));
-    fs.writeFileSync(path.join(p, 'local_abc-123.json'), JSON.stringify({ cliSessionId: 'abc-123', adoptedFromOtherSurface: true }));
-    assert.deepEqual(syncDesktopSessionRecords(personal, work), { toWork: 0, toPersonal: 0, conflicts: 0, deleted: 0 });
-    assert.deepEqual(fs.readdirSync(p), ['local_abc-123.json']);
-    assert.deepEqual(fs.readdirSync(w), ['local_original.json']);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('only the chosen accounts are written, and the others catch up later', (w) => {
+  for (const id of ['personal', 'work', 'third']) w.save(id, turns(1, 0));
+  w.clock = 5;
+  w.sync();
+  w.save('personal', turns(2, 6, { title: 'Renamed' }));
+  w.clock = 8;
+  assert.deepEqual(w.sync({ targets: ['work'], settleMs: 0 }).updated, { personal: 0, work: 1, third: 0 });
+  assert.equal(w.read('third').title, 'Chat');
+  w.clock = 12;
+  w.sync();
+  for (const id of ['personal', 'work', 'third']) assert.equal(w.read(id).title, 'Renamed');
 });
 
-test('repairs only clearly empty matching pointer after Desktop exits and keeps backup', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-desktop-repair-'));
-  try {
-    const personal = path.join(root, 'personal');
-    const work = path.join(root, 'work');
-    const p = path.join(personal, 'claude-code-sessions', 'personal-account', 'device');
-    const w = path.join(work, 'claude-code-sessions', 'work-account', 'device');
-    fs.mkdirSync(p, { recursive: true });
-    fs.mkdirSync(w, { recursive: true });
-    const name = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b.json';
-    const id = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b';
-    const full = { sessionId: id, cliSessionId: '26e615d1-a096-4913-ad43-707fa222f5eb',
-      completedTurns: 380, lastActivityAt: 200, title: 'Full chat' };
-    const empty = { sessionId: id, lastActivityAt: 100, title: 'Full chat' };
-    fs.writeFileSync(path.join(p, name), JSON.stringify(full));
-    fs.writeFileSync(path.join(w, name), JSON.stringify(empty));
-    assert.equal(repairEmptyDesktopSessionRecords(personal, work, { targetProfile: 'personal' }), 0);
-    assert.equal(repairEmptyDesktopSessionRecords(personal, work, { targetProfile: 'work' }), 1);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w, name), 'utf8')), full);
-    assert.equal(listBackups(path.join(w, name)).length, 1);
-    assert.equal(repairEmptyDesktopSessionRecords(personal, work), 0);
-    fs.writeFileSync(path.join(w, name), JSON.stringify({ ...empty, completedTurns: 1 }));
-    assert.equal(repairEmptyDesktopSessionRecords(personal, work), 0);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+scenario('a record Desktop saves in the same moment is not overwritten', (w) => {
+  for (const id of ['personal', 'work']) w.save(id, turns(1, 0));
+  w.clock = 5;
+  w.sync();
+  w.save('personal', turns(2, 6));
+  w.clock = 10;
+  const flush = fs.fsyncSync;
+  mock.method(fs, 'fsyncSync', (fd) => { mock.restoreAll(); w.save('work', turns(1, 0, { title: 'Just now' })); return flush(fd); });
+  assert.equal(w.sync().updated.work, 0);
+  assert.equal(w.read('work').title, 'Just now');
+}, ['personal', 'work']);
 
-test('repair uses branch currently checked out in copied worktree', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-desktop-branch-'));
-  try {
-    const repo = path.join(root, 'repo');
-    fs.mkdirSync(repo);
-    execFileSync('git', ['init', '-b', 'current-branch', repo], { stdio: 'ignore' });
-    const personal = path.join(root, 'personal');
-    const work = path.join(root, 'work');
-    const p = path.join(personal, 'claude-code-sessions', 'personal-account', 'device');
-    const w = path.join(work, 'claude-code-sessions', 'work-account', 'device');
-    fs.mkdirSync(p, { recursive: true });
-    fs.mkdirSync(w, { recursive: true });
-    const name = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b.json';
-    const id = 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b';
-    fs.writeFileSync(path.join(p, name), JSON.stringify({ sessionId: id,
-      cliSessionId: '26e615d1-a096-4913-ad43-707fa222f5eb', completedTurns: 2,
-      lastActivityAt: 200, worktreePath: repo, branch: 'stale-branch' }));
-    fs.writeFileSync(path.join(w, name), JSON.stringify({ sessionId: id, lastActivityAt: 100 }));
-    assert.equal(repairEmptyDesktopSessionRecords(personal, work), 1);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(w, name), 'utf8')).branch, 'current-branch');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+scenario('a closed account follows the branch that is checked out in the folder of the chat', (w) => {
+  const repo = path.join(w.root, 'repo');
+  fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/current\n');
+  for (const id of ['personal', 'work']) w.save(id, turns(1, 0, { cwd: repo, worktreePath: repo, branch: 'old' }));
+  w.open.personal = -10;
+  w.clock = 5;
+  assert.deepEqual(w.sync().updated, { personal: 0, work: 1 });
+  assert.deepEqual([w.read('personal').branch, w.read('work').branch], ['old', 'current']);
+  w.clock = 10;
+  assert.equal(w.sync().updated.work, 0);
+}, ['personal', 'work']);
 
-test('closed profile updates stale branch with backup, then leaves it stable', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-desktop-align-'));
-  try {
-    const repo = path.join(root, 'repo');
-    fs.mkdirSync(repo);
-    execFileSync('git', ['init', '-b', 'current-branch', repo], { stdio: 'ignore' });
-    const profile = path.join(root, 'work');
-    const leaf = path.join(profile, 'claude-code-sessions', 'account', 'device');
-    fs.mkdirSync(leaf, { recursive: true });
-    const file = path.join(leaf, 'local_2de2d777-183f-45a9-abd7-e5a5b7d5a67b.json');
-    fs.writeFileSync(file, JSON.stringify({ cliSessionId: '26e615d1-a096-4913-ad43-707fa222f5eb',
-      completedTurns: 2, worktreePath: repo, branch: 'stale-branch' }));
-    assert.equal(alignDesktopSessionBranches(profile), 1);
-    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).branch, 'current-branch');
-    assert.equal(alignDesktopSessionBranches(profile), 0);
-    assert.equal(listBackups(file, 'branch').length, 1);
-    assert.equal(fs.readdirSync(leaf).filter((name) => name.includes('.backup-')).length, 0);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+scenario('a copy whose folder is gone takes the folder of a copy that still opens', (w) => {
+  const here = path.join(w.root, 'here');
+  const gone = path.join(w.root, 'gone');
+  fs.mkdirSync(here);
+  w.save('personal', turns(1, 0, { cwd: gone, originCwd: gone }));
+  w.save('work', turns(1, 0, { cwd: here, originCwd: here }));
+  const worktree = path.join(w.root, 'tree');
+  w.save('personal', turns(1, 0, { cwd: worktree, cliSessionId: CLI.b }), CLI.b); // lost what Desktop needs to rebuild the worktree
+  w.save('work', turns(1, 0, { cwd: worktree, cliSessionId: CLI.b, worktreePath: worktree, worktreeName: 'tree' }), CLI.b);
+  w.clock = 5;
+  w.sync();
+  assert.deepEqual([w.read('personal').cwd, w.read('personal').originCwd], [here, here]);
+  assert.deepEqual([w.read('personal', CLI.b).worktreePath, w.read('personal', CLI.b).worktreeName], [worktree, 'tree']);
+}, ['personal', 'work']);
 
-const trashed = () => {
-  try { return fs.readdirSync(path.join(stateDir, 'trash', 'chat-pointers')); } catch { return []; }
-};
+scenario('a chat started inside a worktree that is gone learns its project, so that Desktop can go on with it', (w) => {
+  const project = path.join(w.root, 'project');
+  const tree = (name) => path.join(project, '.claude', 'worktrees', name);
+  fs.mkdirSync(path.join(tree('bold-pike-0a1b2c'), '.git'), { recursive: true });
+  fs.writeFileSync(path.join(tree('bold-pike-0a1b2c'), '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  const places = { [CHAT]: tree('calm-euler-0a1b2c'), [CLI.b]: tree('bold-pike-0a1b2c'), [CLI.c]: path.join(w.root, 'moved', '.claude', 'worktrees', 'calm-euler-0a1b2c') };
+  for (const id of ['personal', 'work']) for (const [chat, cwd] of Object.entries(places)) w.save(id, turns(1, 0, { cwd, originCwd: cwd, cliSessionId: chat }), chat);
+  w.clock = 5;
+  assert.deepEqual(w.sync().updated, { personal: 1, work: 1 });
+  const { cwd, originCwd, worktreePath, worktreeName, branch } = w.read('work');
+  assert.deepEqual({ cwd, originCwd, worktreePath, worktreeName, branch },
+    { cwd: places[CHAT], originCwd: project, worktreePath: places[CHAT], worktreeName: 'calm-euler-0a1b2c', branch: 'claude/calm-euler-0a1b2c-11111111' });
+  assert.equal(listBackups(w.file('work'), 'sync', w).length, 1);
+  w.clock = 10;
+  assert.deepEqual(w.sync().updated, { personal: 0, work: 0 });
+}, ['personal', 'work']);
 
-test('propagates a deletion to the other profile through the trash, once proven safe', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-delprop-');
-  const before = trashed().length;
-  try {
-    fs.writeFileSync(path.join(p, 'local_abc.json'), '{"title":"a"}');
-    fs.writeFileSync(path.join(p, 'local_dd.json'), '{"title":"k"}');
-    syncDesktopSessionRecords(personal, work); // copies both
-    syncDesktopSessionRecords(personal, work); // records the baseline
-    fs.rmSync(path.join(w, 'local_abc.json'));
-    const result = syncDesktopSessionRecords(personal, work);
-    assert.equal(result.deleted, 1);
-    assert.equal(fs.existsSync(path.join(p, 'local_abc.json')), false);
-    assert.equal(fs.existsSync(path.join(w, 'local_abc.json')), false);
-    assert.equal(fs.existsSync(path.join(p, 'local_dd.json')), true);
-    assert.equal(trashed().length, before + 1);
-    assert.equal(syncDesktopSessionRecords(personal, work).deleted, 0);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+scenario('a chat with the branch of the project gets its own back in every account, and keeps it', (w) => {
+  const project = path.join(w.root, 'project');
+  const cwd = path.join(project, '.claude', 'worktrees', 'calm-euler-0a1b2c');
+  const logFolders = [path.join(w.root, 'logs')];
+  const log = path.join(logFolders[0], cwd.replace(/[^a-zA-Z0-9]/g, '-'), `${CLI.a}.jsonl`);
+  for (const folder of [cwd, path.join(project, '.git'), path.dirname(log)]) fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(project, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  fs.writeFileSync(log, `${JSON.stringify({ cwd, gitBranch: 'feature/x' })}\n`);
+  const place = { cwd, originCwd: project, worktreePath: cwd, worktreeName: 'calm-euler-0a1b2c' };
+  w.save('personal', turns(1, 0, { ...place, branch: 'main' }));
+  w.save('work', turns(1, 0, { ...place, branch: 'feature/x' }));
+  w.open.personal = -10;
+  w.clock = 5;
+  assert.deepEqual(w.sync({ logFolders }).updated, { personal: 1, work: 0 });
+  assert.deepEqual([w.read('personal').branch, w.read('work').branch], ['feature/x', 'feature/x']);
+  assert.equal(JSON.parse(fs.readFileSync(listBackups(w.file('personal'), 'sync', w)[0], 'utf8')).branch, 'main');
+  w.clock = 10;
+  assert.deepEqual(w.sync({ logFolders }).updated, { personal: 0, work: 0 });
+}, ['personal', 'work']);
 
-test('keeps a chat that changed after the other profile deleted it', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-delchanged-');
-  try {
-    fs.writeFileSync(path.join(p, 'local_abc.json'), '{"title":"a"}');
-    syncDesktopSessionRecords(personal, work);
-    syncDesktopSessionRecords(personal, work);
-    fs.rmSync(path.join(w, 'local_abc.json'));
-    fs.writeFileSync(path.join(p, 'local_abc.json'), '{"title":"a","completedTurns":3}');
-    assert.equal(syncDesktopSessionRecords(personal, work).deleted, 0);
-    assert.equal(fs.existsSync(path.join(p, 'local_abc.json')), true);
-    assert.equal(fs.existsSync(path.join(w, 'local_abc.json')), false); // and not copied back
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+scenario('every folder of the signed-in accounts takes part, folders of former accounts do not', (w) => {
+  const second = path.join(w.profiles.work, 'claude-code-sessions', 'second', 'org');
+  const former = path.join(w.profiles.work, 'claude-code-sessions', 'former', 'org');
+  for (const [dir, id] of [[second, CLI.b], [former, CLI.c]]) {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `local_${id}.json`), JSON.stringify({ sessionId: `local_${id}`, cliSessionId: id, completedTurns: 1 }));
+    fs.utimesSync(path.join(dir, `local_${id}.json`), new Date(w.at(0)), new Date(w.at(0)));
+  }
+  fs.writeFileSync(path.join(w.profiles.work, 'claude_desktop_config.json'), JSON.stringify({ preferences: { epitaxyPrefs: {
+    'dframe-code-sections': { 'work-account/org': { sections: [] }, 'second/org': { sections: [] } } } } }));
+  w.clock = 5;
+  assert.equal(w.sync().copied.personal, 1);
+  assert.deepEqual([w.has('personal', CLI.b), w.has('personal', CLI.c)], [true, false]);
+}, ['personal', 'work']);
 
-test('never deletes without a baseline, when disabled, when too new, or on mass disappearance', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-delguard-');
-  try {
-    for (const id of ['a1', 'a2', 'a3', 'a4', 'a5']) fs.writeFileSync(path.join(p, `local_${id}.json`), `{"t":"${id}"}`);
-    syncDesktopSessionRecords(personal, work);
-    // Work is wiped right after the first run: no baseline from a previous tick yet for hashes of a stable layout.
-    for (const id of ['a1', 'a2', 'a3', 'a4', 'a5']) fs.rmSync(path.join(w, `local_${id}.json`));
-    assert.equal(syncDesktopSessionRecords(personal, work, { propagateDeletions: false }).deleted, 0);
-    assert.equal(syncDesktopSessionRecords(personal, work, { minAgeMs: 60000 }).deleted, 0);
-    assert.equal(syncDesktopSessionRecords(personal, work).deleted, 0); // 5 of 5 missing: mass guard
-    assert.equal(fs.readdirSync(p).filter((name) => name.startsWith('local_')).length, 5);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a changed session folder layout suspends deletion for that run', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-dellayout-');
-  try {
-    fs.writeFileSync(path.join(p, 'local_abc.json'), '{"t":1}');
-    syncDesktopSessionRecords(personal, work);
-    syncDesktopSessionRecords(personal, work);
-    fs.rmSync(path.join(w, 'local_abc.json'));
-    // A newer account folder appears in Work, so the "active" leaf is now a different, empty one.
-    const other = path.join(work, 'claude-code-sessions', 'second-account', 'device');
-    fs.mkdirSync(other, { recursive: true });
-    fs.writeFileSync(path.join(other, 'local_ee.json'), '{}');
-    assert.equal(syncDesktopSessionRecords(personal, work).deleted, 0);
-    assert.equal(fs.existsSync(path.join(p, 'local_abc.json')), true);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('uses every active session folder of the signed-in accounts and reports no multi-folder error', () => {
-  const { root, personal, work, p } = twoProfiles('claude-desktop-multileaf-');
-  try {
-    // Work is signed in with two accounts; each has a session folder.
-    const second = path.join(work, 'claude-code-sessions', 'acct2', 'device');
-    fs.mkdirSync(second, { recursive: true });
-    fs.writeFileSync(path.join(work, 'claude_desktop_config.json'), JSON.stringify({ preferences: { epitaxyPrefs: {
-      'dframe-code-sections': { 'account/org': { sections: [] }, 'acct2/org': { sections: [] } } } } }));
-    fs.writeFileSync(path.join(second, 'local_a2.json'), '{"title":"two"}');
-    fs.writeFileSync(path.join(p, 'local_a1.json'), '{"title":"one"}');
-    const result = syncDesktopSessionRecords(personal, work);
-    assert.equal(result.toPersonal, 1); // the chat that lives in Work's second account folder
-    assert.equal(result.toWork, 1);
-    assert.equal(fs.existsSync(path.join(p, 'local_a2.json')), true);
-    assert.equal(syncDesktopSessionRecords(personal, work).toWork, 0);
-    // An account that is no longer signed in is not synced.
-    const stale = path.join(work, 'claude-code-sessions', 'gone', 'device');
-    fs.mkdirSync(stale, { recursive: true });
-    fs.writeFileSync(path.join(stale, 'local_f9.json'), '{}');
-    assert.equal(syncDesktopSessionRecords(personal, work).toPersonal, 0);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('repairs and branch alignment reach pointers in every active session folder', () => {
-  const { root, work } = twoProfiles('claude-desktop-multileaf-align-');
-  try {
-    const second = path.join(work, 'claude-code-sessions', 'acct2', 'device');
-    fs.mkdirSync(second, { recursive: true });
-    fs.writeFileSync(path.join(work, 'claude_desktop_config.json'), JSON.stringify({ preferences: { epitaxyPrefs: {
-      'dframe-code-sections': { 'account/org': { sections: [] }, 'acct2/org': { sections: [] } } } } }));
-    const repo = path.join(root, 'repo');
-    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
-    fs.writeFileSync(path.join(repo, '.git', 'HEAD'), 'ref: refs/heads/current\n');
-    const file = path.join(second, 'local_aa.json');
-    fs.writeFileSync(file, JSON.stringify({ sessionId: 'local_aa', cliSessionId: 'cli', completedTurns: 2, worktreePath: repo, branch: 'old' }));
-    assert.equal(alignDesktopSessionBranches(work), 1);
-    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).branch, 'current');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('backups go to the dedicated folder and only the newest are kept', () => {
-  const { root, p, personal } = twoProfiles('claude-desktop-backups-');
-  try {
-    const file = path.join(p, 'local_bb.json');
-    for (let i = 0; i < 8; i++) {
-      fs.writeFileSync(file, JSON.stringify({ sessionId: 'local_bb', cliSessionId: 'c', completedTurns: 1, worktreePath: path.join(root, 'repo'), branch: `b${i}` }));
-      const repo = path.join(root, 'repo');
-      fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
-      fs.writeFileSync(path.join(repo, '.git', 'HEAD'), `ref: refs/heads/new${i}\n`);
-      assert.equal(alignDesktopSessionBranches(personal), 1);
-    }
-    assert.equal(listBackups(file, 'branch').length, 5);
-    assert.ok(listBackups(file, 'branch')[0].startsWith(path.join(stateDir, 'backups')));
-    assert.equal(fs.readdirSync(p).some((name) => name.includes('.backup-')), false);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a chat that has not started yet is copied only once it has a CLI session id', () => {
-  const { root, personal, work, p, w } = twoProfiles('claude-desktop-stub-');
-  try {
-    const file = path.join(p, 'local_33333333-3333-4333-8333-333333333333.json');
-    fs.writeFileSync(file, JSON.stringify({ sessionId: 'local_33333333-3333-4333-8333-333333333333', title: 'New chat' }));
-    assert.equal(syncDesktopSessionRecords(personal, work).toWork, 0);
-    assert.equal(fs.existsSync(path.join(w, 'local_33333333-3333-4333-8333-333333333333.json')), false);
-    fs.writeFileSync(file, JSON.stringify({ sessionId: 'local_33333333-3333-4333-8333-333333333333', cliSessionId: '0ee799c5-8c6a-4a76-b678-e6421d980708', completedTurns: 1, title: 'New chat' }));
-    assert.equal(syncDesktopSessionRecords(personal, work).toWork, 1);
-    assert.equal(JSON.parse(fs.readFileSync(path.join(w, 'local_33333333-3333-4333-8333-333333333333.json'), 'utf8')).completedTurns, 1);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+scenario('an account nobody signed in to yet does not stop the others', (w) => {
+  fs.rmSync(path.join(w.profiles.work, 'claude-code-sessions'), { recursive: true });
+  fs.mkdirSync(path.join(w.profiles.work, 'claude-code-sessions'));
+  w.save('personal', turns(1, 0));
+  w.clock = 5;
+  const third = syncDesktopChats(w.profiles, { stateDir: w.stateDir, now: () => w.at(5) });
+  assert.equal(third.copied.third, 1);
 });

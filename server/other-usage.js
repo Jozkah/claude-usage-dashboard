@@ -12,9 +12,10 @@ import path from 'node:path';
 import { priceFor, costOf } from './pricing.js';
 
 const STATE_VERSION = 2;
-/* Prompt size class of one request (long-context rates apply per request, buckets are per day): 0 up to 200k, 1 up to 272k, 2 above. */
-const promptClass = (n) => (n > 272000 ? 2 : n > 200000 ? 1 : 0);
-const PROMPT_OF_CLASS = [0, 200001, 272001];
+/* Prompt size class of one request (long-context rates apply per request, buckets are per day): 0 up to 100k, 3 up to 200k,
+   1 up to 272k, 2 above. The numbers are stored; 3 came last, and older Codex buckets up to 200k are 0, which costs the same. */
+const promptClass = (n) => (n > 272000 ? 2 : n > 200000 ? 1 : n > 100000 ? 3 : 0);
+const PROMPT_OF_CLASS = [0, 200001, 272001, 100001];
 const CHUNK = 1 << 20;
 const pad = (n) => String(n).padStart(2, '0');
 const dayKey = (ts) => {
@@ -72,7 +73,7 @@ export function createOtherUsageStore({ now = Date.now, chunkSize = 4 * 1024 * 1
     dirty = false;
     const tmp = `${stateFile}.tmp`;
     try {
-      await fs.promises.writeFile(tmp, JSON.stringify(state));
+      await fs.promises.writeFile(tmp, JSON.stringify(state), { flush: true }); // a power cut must not leave a file full of zeros
       await fs.promises.rename(tmp, stateFile);
     } catch { dirty = true; }
   }
@@ -176,7 +177,8 @@ export function createOtherUsageStore({ now = Date.now, chunkSize = 4 * 1024 * 1
         const day = dayKey(m?.time?.created);
         if (!t || !day || m.role !== 'assistant') continue;
         const cache = t.cache || {};
-        const b = [Number(t.input) || 0, Number(t.output) || 0, Number(cache.read) || 0, Number(cache.write) || 0, Number(t.reasoning) || 0, 1];
+        const reasoning = Number(t.reasoning) || 0; // counted next to the output here; Codex counts it as part of the output
+        const b = [Number(t.input) || 0, (Number(t.output) || 0) + reasoning, Number(cache.read) || 0, Number(cache.write) || 0, reasoning, 1];
         if (!b[0] && !b[1] && !b[2] && !b[3]) continue;
         add(next, day, 'opencode', m.modelID || 'unknown', folderOf(m.path?.cwd), b, b[0] + b[2] + b[3]);
       }
@@ -193,7 +195,6 @@ export function createOtherUsageStore({ now = Date.now, chunkSize = 4 * 1024 * 1
       await scanOpenCode(openCodeDb);
       progress.ready = true;
       progress.updatedAt = now();
-      dirty = true;
       await save();
     } finally { progress.scanning = false; running = false; }
   }
@@ -214,7 +215,7 @@ export function createOtherUsageStore({ now = Date.now, chunkSize = 4 * 1024 * 1
           const row = out.get(day) || { date: day, clients: {} };
           out.set(day, row);
           const c = (row.clients[names[client] || client] ||= sliceOf());
-          const price = priceFor(model);
+          const price = priceFor(model, day);
           const cost = price ? costOf(price, { in: b[0], out: b[1], cr: b[2], c5: b[3], c1: 0, prompt: PROMPT_OF_CLASS[cls] }) : 0;
           const tok = b[0] + b[1] + b[2] + b[3];
           c.requests += b[5]; c.input += b[0]; c.output += b[1]; c.cacheRead += b[2]; c.cacheWrite += b[3]; c.reasoning += b[4];

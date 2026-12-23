@@ -1,485 +1,279 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import crypto from 'node:crypto';
-import { createBackup, loadState, saveState, moveToTrash } from './sync-support.js';
+import { createBackup, loadState, moveToTrash, saveState, writeFileAtomic } from './sync-support.js';
+import { createChatIndex } from './desktop-profiles.js';
+import { PLACE, cached, createPlaces } from './chat-place.js';
 
-const POINTER = /^local_[0-9a-f-]+\.json$/i;
+/*
+ * Keeps the chats of all Claude Desktop accounts the same.
+ *
+ * Desktop reads its chat records once, while it starts. After that it works from memory: it writes the whole record of a
+ * chat when something about it changes, and never looks at the file again. Two things follow from that:
+ *  - All records are kept up to date all the time, for open windows too. A window shows the result after its next start,
+ *    however quickly it is restarted.
+ *  - An open window can write an old state back, just by showing the chat. What such a window still remembers is noted
+ *    (`state.windows`), so an old name is not mistaken for a new decision of the person.
+ */
 
-function listLeaves(profile) {
-  const root = path.join(profile, 'claude-code-sessions');
-  const leaves = [];
-  let accounts;
-  try { accounts = fs.readdirSync(root, { withFileTypes: true }); }
-  catch (error) {
-    if (error.code === 'ENOENT') return leaves;
-    throw error;
+const LOADING_MS = 20_000; // a starting window reads its records
+const DAMAGED_MS = 10_000; // younger than this, a broken record may simply not be finished
+
+// Belongs to the account or window that wrote the record: connectors, Remote Control, pins, browser tabs.
+const OWN = /^(?:remoteMcpServersConfig|enabledMcpTools|connectorKeyHolders|connectorWireNames|bridgeSessionIds|cloudSessionId|pinCopyId|emailAddress|chromeTabGroupId|usedBeforeMcpScan|remoteControl(?!Descendant$).*)$/;
+// Unfinished work. Desktop picks it up by itself when it loads the record, so a copy would run the chat in two windows.
+const RUNNING = new Set(['turnOpenAt', 'turnOpenFor', 'interruptedByQuitAt', 'interruptedByQuitFor', 'interruptedByAppCrash',
+  'interruptedUnseenResume', 'interruptedAgentsOnly', 'interruptedAtPermissionsCard', 'quitCutOthersTurn', 'stoppedLoopsEndAt',
+  'leftRunning', 'queuedSideSessionNotes', 'sideSessionReportOwed']);
+
+// What the person decides about a chat, apart from talking in it. `time` is the field that says when, if Desktop keeps one.
+const CHOICES = {
+  title: { fields: ['title', 'titleSource', 'titleSetAtMs', 'previousTitles'], time: 'titleSetAtMs', value: (facts) => facts.title || undefined },
+  archive: { fields: ['isArchived', 'archiveSetAtMs', 'archivedInTerminalAtMs', 'autoArchiveExempt'], time: 'archiveSetAtMs', value: (facts) => facts.isArchived === true },
+  star: { fields: ['isStarred'], time: '', value: (facts) => facts.isStarred === true },
+};
+const KINDS = Object.keys(CHOICES);
+
+const pick = (record, fields) => Object.fromEntries(fields.filter((field) => record[field] !== undefined).map((field) => [field, record[field]]));
+const put = (record, fields, values) => { for (const field of fields) { if (values[field] === undefined) delete record[field]; else record[field] = values[field]; } };
+const portable = (record) => Object.fromEntries(Object.entries(record).filter(([field]) => !OWN.test(field) && !RUNNING.has(field)));
+const hasConversation = (facts) => !!facts.cliSessionId || Number(facts.completedTurns) > 0;
+const readRecord = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+
+/** Above zero when record `a` knows more of the conversation than `b`; zero when equal or when it cannot be told. */
+function compareProgress(a, b) {
+  if (!Number.isFinite(a.lastActivityAt) || !Number.isFinite(b.lastActivityAt)) return 0;
+  for (const field of ['lastActivityAt', 'lastTurnEdgeAt', 'latestUserFrameAt', 'completedTurns']) {
+    if (Number.isFinite(a[field]) && Number.isFinite(b[field]) && a[field] !== b[field]) return a[field] - b[field];
   }
-  for (const account of accounts) {
-    if (!account.isDirectory()) continue;
-    for (const device of fs.readdirSync(path.join(root, account.name), { withFileTypes: true })) {
-      if (device.isDirectory()) leaves.push(path.join(root, account.name, device.name));
+  return 0;
+}
+
+/** Does chat name `a` come after `b`? Desktop lists the names a chat had before. */
+const renamedFrom = (a, b) => !!a.previousTitles?.includes(b.title) && !b.previousTitles?.includes(a.title);
+
+/** The copy that carries a new decision, or null when nobody changed anything. Copies come with the main account first. */
+function newDecision(kind, copies, agreed, rememberedBy) {
+  const { time, value } = CHOICES[kind];
+  const timeOf = (facts) => Number(facts?.[time]) || 0;
+  const replaces = (a, b) => kind === 'title' && renamedFrom(a, b);
+  let best = null;
+  for (const copy of copies) {
+    const mine = value(copy.facts);
+    const when = timeOf(copy.facts);
+    if (mine === undefined || when < timeOf(agreed)) continue;
+    if (agreed && when === timeOf(agreed) && (mine === value(agreed) || mine === rememberedBy(copy.id) || replaces(agreed, copy.facts))) continue;
+    const newer = !best || when - timeOf(best.facts) || Number(replaces(copy.facts, best.facts)) - Number(replaces(best.facts, copy.facts)) ||
+      compareProgress(copy.facts, best.facts);
+    if (Number(newer) > 0) best = copy;
+  }
+  return best;
+}
+
+/** When the person deleted a chat, from the marker Desktop leaves behind. */
+function deletionTime(marker) {
+  try { return Number(fs.readFileSync(marker, 'utf8')) || 0; } catch { return 0; }
+}
+
+/**
+ * One round over all accounts. Costs a directory listing when nothing changed.
+ * @param {Record<string, string>} profiles id -> Desktop profile folder; the first one wins when nothing else decides
+ * @param {{ index?: ReturnType<typeof createChatIndex>, startedAt?: Record<string, number | null>, targets?: string[],
+ *   settleMs?: number, stateDir?: string, logFolders?: string[], now?: () => number, errors?: { file: string, error: string }[] }} [options]
+ *   `startedAt`: when each open window was started, null for closed ones. `targets`: only write into these accounts.
+ *   `settleMs`: leave records alone that were written more recently than this by an open window, or by us for a running chat.
+ */
+export function syncDesktopChats(profiles, { index = createChatIndex(), startedAt = {}, targets = Object.keys(profiles),
+  settleMs = 60_000, stateDir, logFolders, now = Date.now, errors = [] } = {}) {
+  const time = now();
+  const zero = () => Object.fromEntries(Object.keys(profiles).map((id) => [id, 0]));
+  const result = { copied: zero(), updated: zero(), deleted: 0, branches: 0, waiting: /** @type {Record<string, number>} */ ({}) };
+  const report = (file, error) => errors.push({ file, error: error?.message || String(error) });
+
+  /** @type {Map<string, import('./desktop-profiles.js').ProfileChats>} */
+  const views = new Map();
+  for (const [id, profile] of Object.entries(profiles)) {
+    try { const view = index.read(profile); if (view) views.set(id, view); }
+    catch (error) { report(profile, error); }
+  }
+  const names = new Set([...views.values()].flatMap((view) => [...view.chats.keys()]));
+
+  const saved = loadState(stateDir, 'chat-sync', null);
+  const formerTitles = saved ? {} : loadState(stateDir, 'label-titles', {}); // kept by the previous version of this sync
+  /**
+   * `chats`: what all accounts agreed on. `windows`: per account and chat, when we last wrote the record (`at`) and what
+   * an open window still remembers instead of the agreed state (`old`).
+   */
+  const state = { chats: saved?.chats || {}, windows: saved?.windows || {} };
+  const savedText = JSON.stringify(state);
+  const windowNote = (id, name) => ((state.windows[id] ||= {})[name] ||= {});
+  /** Is the record ours, written while the window was open? Then that window does not know what is in it. */
+  const unseen = (id, name) => {
+    const entry = state.windows[id]?.[name];
+    const chat = views.get(id)?.chats.get(name);
+    return !!startedAt[id] && !!chat && entry.at >= /** @type {number} */ (startedAt[id]) && Math.floor(chat.mtimeMs) <= entry.at;
+  };
+
+  for (const name of Object.keys(state.chats)) if (!names.has(name)) delete state.chats[name];
+  for (const [id, view] of views) {
+    for (const [name, entry] of Object.entries(state.windows[id] || {})) {
+      if (unseen(id, name)) continue;
+      // The window has read this record since, or wrote it itself: it remembers exactly what the record says.
+      const facts = view.chats.get(name)?.facts;
+      const old = Object.entries(entry.old || {}).filter(([kind, value]) => facts && (CHOICES[kind].value(facts) ?? null) === value);
+      if (old.length) state.windows[id][name] = { old: Object.fromEntries(old) }; else delete state.windows[id][name];
     }
   }
-  return leaves;
-}
 
-function newestPointerMtime(leaf) {
-  let newest = 0;
-  try {
-    for (const file of fs.readdirSync(leaf)) {
-      if (POINTER.test(file)) newest = Math.max(newest, fs.statSync(path.join(leaf, file)).mtimeMs);
+  const places = new Map([...views].map(([id, view]) => [id, createPlaces([...view.chats.values()].flatMap(({ facts }) => facts || []), { logFolders })]));
+
+  const syncChat = (name) => {
+    const uuid = name.slice('local_'.length, -'.json'.length).toLowerCase();
+    const copies = [];
+    for (const [id, view] of views) {
+      const chat = view.chats.get(name);
+      if (chat?.error) report(chat.file, chat.error);
+      if (chat?.facts) copies.push({ id, file: chat.file, size: chat.size, mtimeMs: chat.mtimeMs, facts: chat.facts });
     }
-  } catch { /* unreadable leaf counts as empty */ }
-  return newest;
-}
+    if (!copies.length) return;
+    const talked = copies.filter((copy) => hasConversation(copy.facts));
+    const newest = (talked.length ? talked : copies).reduce((best, copy) => compareProgress(copy.facts, best.facts) > 0 ? copy : best);
+    const isBehind = (copy) => talked.length > 0 && compareProgress(newest.facts, copy.facts) > 0;
+    const lastActivity = Math.max(...copies.map((copy) => Number(copy.facts.lastActivityAt) || copy.mtimeMs));
 
-// Account ids of the sidebar scopes in the profile config ("<account>/<org>" keys), lowercased.
-export function activeAccountIds(profile) {
-  try {
-    const text = fs.readFileSync(path.join(profile, 'claude_desktop_config.json'), 'utf8').replace(/^﻿/, '');
-    const scopes = JSON.parse(text).preferences?.epitaxyPrefs?.['dframe-code-sections'];
-    return Object.keys(scopes && typeof scopes === 'object' ? scopes : {}).map((scope) => scope.split('/')[0].toLowerCase());
-  } catch { return []; }
-}
-
-// A profile can hold several account/device folders (second sign-in, new device id). Active
-// leaves are those of accounts signed in per the config; without a match the folder with the
-// most recently modified pointer is used. Newest first.
-export function activeSessionLeaves(profile) {
-  const leaves = listLeaves(profile);
-  if (!leaves.length) {
-    const error = /** @type {NodeJS.ErrnoException} */ (new Error(`No local Desktop session folder found in profile ${profile}.`));
-    error.code = 'NO_SESSION_FOLDER';
-    throw error;
-  }
-  const ranked = leaves.map((leaf) => [leaf, newestPointerMtime(leaf)])
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([leaf]) => leaf);
-  const accounts = new Set(activeAccountIds(profile));
-  const matching = ranked.filter((leaf) => accounts.has(path.basename(path.dirname(leaf)).toLowerCase()));
-  return matching.length ? matching : ranked.slice(0, 1);
-}
-
-// The leaf where new pointers are written.
-export function sessionLeaves(profile) { return activeSessionLeaves(profile)[0]; }
-
-// Pointer name -> full path across every active leaf (newest copy wins).
-function profileFiles(profile) {
-  const files = new Map();
-  const mtimes = new Map();
-  for (const leaf of activeSessionLeaves(profile)) {
-    for (const name of fs.readdirSync(leaf)) {
-      if (!POINTER.test(name)) continue;
-      const full = path.join(leaf, name);
-      let mtime = 0;
-      try { mtime = fs.statSync(full).mtimeMs; } catch { continue; }
-      if (!files.has(name) || mtimes.get(name) < mtime) { files.set(name, full); mtimes.set(name, mtime); }
+    const deletions = [...views.values()].filter((view) => !view.chats.has(name) && view.deleted.has(uuid)).map((view) => deletionTime(view.deleted.get(uuid)));
+    if (deletions.some((when) => when >= lastActivity)) {
+      for (const copy of copies.filter(({ id }) => targets.includes(id))) {
+        try { moveToTrash(copy.file, 'chat-pointers', { stateDir }); result.deleted++; } catch (error) { report(copy.file, error); }
+      }
+      return;
     }
-  }
-  return files;
-}
 
-function recordError(options, file, error) {
-  if (Array.isArray(options?.errors)) options.errors.push({ file, error: error?.message || String(error) });
-}
-
-function pairKey(a, b) {
-  return [path.resolve(a), path.resolve(b)].sort().join('|').toLowerCase();
-}
-
-const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
-const sideKey = (profile) => path.resolve(profile).toLowerCase();
-
-// Deleting a pointer in one profile removes the other profile's copy (moved to the sync trash,
-// never hard-deleted) only when all of this holds: both profiles had it at an earlier tick,
-// the remaining copy is byte-identical to what that tick recorded, it is older than minAgeMs,
-// the session folders are the same as at that tick, and the missing side is not suspiciously
-// empty or missing most of its chats.
-/** @param {string} personalProfile @param {string} workProfile @param {{ minAgeMs?: number, inspectConflicts?: boolean, stateDir?: string, errors?: any[], propagateDeletions?: boolean }} [options] */
-export function syncDesktopSessionRecords(personalProfile, workProfile, { minAgeMs = 0, inspectConflicts = true, stateDir, errors, propagateDeletions = true } = {}) {
-  const sides = [{ profile: personalProfile, name: 'work' }, { profile: workProfile, name: 'personal' }];
-  const leafOf = [sessionLeaves(personalProfile), sessionLeaves(workProfile)];
-  const options = { errors };
-  let toWork = 0;
-  let toPersonal = 0;
-  let conflicts = 0;
-  let deleted = 0;
-  // Pointers seen in both profiles (or copied by us) before. One that is later missing on
-  // one side was deleted there, so it is not copied back.
-  const state = loadState(stateDir, 'chat-pairs', {});
-  const baselines = loadState(stateDir, 'chat-baselines', {});
-  const key = pairKey(personalProfile, workProfile);
-  const known = new Set(Array.isArray(state[key]) ? state[key] : []);
-  const knownBefore = known.size;
-  const baseline = baselines[key] || { layout: {}, files: {} };
-  const keys = [sideKey(personalProfile), sideKey(workProfile)];
-  const layout = Object.fromEntries(keys.map((k, i) => [k, activeSessionLeaves(sides[i].profile).join('|')]));
-  const layoutStable = keys.every((k) => baseline.layout?.[k] === layout[k]);
-  let maps = [profileFiles(personalProfile), profileFiles(workProfile)];
-
-  if (propagateDeletions && layoutStable) {
-    for (const [present, absent] of [[0, 1], [1, 0]]) {
-      const missing = [...known].filter((file) => maps[present].has(file) && !maps[absent].has(file));
-      if (!missing.length) continue;
-      // A mass disappearance (wiped or unmounted side): not a user deleting chats.
-      const knownHere = [...known].filter((file) => maps[present].has(file) || maps[absent].has(file)).length;
-      if (missing.length > Math.max(3, Math.ceil(knownHere / 2))) continue;
-      for (const file of missing) {
-        const full = maps[present].get(file);
-        try {
-          const recorded = baseline.files?.[file]?.[keys[present]];
-          if (!recorded) continue;
-          const stat = fs.statSync(full);
-          if (minAgeMs > 0 && Date.now() - stat.mtimeMs < minAgeMs) continue;
-          if (sha(full) !== recorded) continue; // changed since both profiles last agreed: keep it
-          moveToTrash(full, 'chat-pointers', { stateDir });
-          known.delete(file);
-          delete baseline.files[file];
-          deleted++;
-        } catch (error) { recordError(options, full, error); }
+    const formerTitle = formerTitles[newest.facts.cliSessionId] ?? formerTitles[newest.facts.sessionId];
+    const before = state.chats[name] || { ...(formerTitle && { title: { title: formerTitle } }), archive: {}, star: {} };
+    /** @type {Record<string, Record<string, any>>} */
+    const agreed = {};
+    for (const kind of KINDS) {
+      const { fields, time: timeField, value } = CHOICES[kind];
+      const source = newDecision(kind, copies, before[kind], (id) => state.windows[id]?.[name]?.old?.[kind]);
+      if (source) {
+        agreed[kind] = pick(source.facts, fields);
+        delete state.windows[source.id]?.[name]?.old?.[kind];
+      } else if (before[kind]) {
+        const same = copies.find(({ facts }) => value(facts) === value(before[kind]) && (Number(facts[timeField]) || 0) >= (Number(before[kind][timeField]) || 0));
+        agreed[kind] = same ? pick(same.facts, fields) : before[kind];
       }
     }
-    maps = [profileFiles(personalProfile), profileFiles(workProfile)];
-  }
-
-  for (const file of maps[0].keys()) if (maps[1].has(file)) known.add(file);
-  for (const [index, direction] of /** @type {[number, string][]} */ ([[0, 'work'], [1, 'personal']])) {
-    const source = maps[index];
-    const targetMap = maps[1 - index];
-    const targetLeaf = leafOf[1 - index];
-    for (const file of source.keys()) {
-      const from = source.get(file);
-      const to = path.join(targetLeaf, file);
-      if (targetMap.has(file) || fs.existsSync(to)) continue;
-      if (known.has(file)) continue; // deleted in the target profile
-      const temp = path.join(targetLeaf, `.sync-${crypto.randomUUID()}.tmp`);
-      try {
-        const before = fs.statSync(from);
-        if (minAgeMs > 0 && Date.now() - before.mtimeMs < minAgeMs) continue;
-        let record;
-        try { record = JSON.parse(fs.readFileSync(from, 'utf8')); }
-        catch (error) {
-          if (error instanceof SyntaxError) continue;
-          throw error;
-        }
-        // A chat that has not started yet (no CLI session id) is only a stub. Copying it freezes the stub in the other
-        // profile, because an open Desktop app is never rewritten, so the real chat would not show up until a restart.
-        // It is copied on a later tick, once its first turn has produced a session id.
-        if (typeof record.sessionId === 'string' && !record.cliSessionId && !(Number(record.completedTurns) > 0)) continue;
-        // Claude's live resume import creates a new pointer named after cliSessionId.
-        // Copying either pointer again would create duplicate sidebar entries.
-        // Pointers this dashboard wrote for VS Code chats (adoptedFrom) are the exception: they are named after the CLI session, so they never duplicate.
-        if ((record.adoptedFromOtherSurface && record.adoptedFrom !== 'vscode') ||
-            (typeof record.cliSessionId === 'string' && /^[0-9a-f-]+$/i.test(record.cliSessionId) &&
-             (targetMap.has(`local_${record.cliSessionId}.json`) || fs.existsSync(path.join(targetLeaf, `local_${record.cliSessionId}.json`))))) continue;
-        fs.copyFileSync(from, temp, fs.constants.COPYFILE_EXCL);
-        const after = fs.statSync(from);
-        if (before.size !== after.size || before.mtimeMs !== after.mtimeMs) continue;
-        JSON.parse(fs.readFileSync(temp, 'utf8'));
-        // Linking a complete temporary copy makes the destination visible atomically.
-        try { fs.linkSync(temp, to); }
-        catch (error) {
-          // File systems without hard links: fall back to rename, guarded by an existence check.
-          if (!['EPERM', 'EINVAL', 'ENOTSUP', 'EXDEV', 'ENOSYS'].includes(error.code)) throw error;
-          if (fs.existsSync(to)) continue;
-          fs.renameSync(temp, to);
-        }
-        known.add(file);
-        if (direction === 'work') toWork++;
-        else toPersonal++;
-      } catch (error) {
-        if (error.code !== 'EEXIST' && !(error instanceof SyntaxError)) recordError(options, from, error);
-      } finally {
-        fs.rmSync(temp, { force: true });
+    // Archived somewhere, then continued in another window: the chat stays in the list.
+    if (agreed.archive?.isArchived && !(agreed.archive.archiveSetAtMs >= lastActivity) &&
+        !copies.some((copy) => copy.facts.isArchived && !isBehind(copy))) agreed.archive = { ...pick(newest.facts, CHOICES.archive.fields), isArchived: false };
+    state.chats[name] = agreed;
+    const outdated = (facts) => KINDS.filter((kind) => agreed[kind] && CHOICES[kind].value(facts) !== CHOICES[kind].value(agreed[kind]));
+    for (const copy of copies) {
+      for (const kind of outdated(copy.facts)) {
+        const entry = windowNote(copy.id, name);
+        entry.old ||= {};
+        if (!(kind in entry.old)) entry.old[kind] = CHOICES[kind].value(copy.facts) ?? null;
       }
     }
-  }
 
-  // Record what both profiles hold now, so a later one-sided disappearance can be proven a deletion.
-  maps = [profileFiles(personalProfile), profileFiles(workProfile)];
-  const files = {};
-  for (const [file, personalFile] of maps[0]) {
-    const workFile = maps[1].get(file);
-    if (!workFile) continue;
-    try {
-      const hashes = [sha(personalFile), sha(workFile)];
-      files[file] = { [keys[0]]: hashes[0], [keys[1]]: hashes[1] };
-      if (inspectConflicts && hashes[0] !== hashes[1]) conflicts++;
-    } catch (error) { recordError(options, workFile, error); }
-  }
-  const nextBaseline = { layout, files };
-  if (known.size !== knownBefore || deleted) { state[key] = [...known]; saveState(stateDir, 'chat-pairs', state); }
-  if (JSON.stringify(nextBaseline) !== JSON.stringify(baselines[key])) {
-    baselines[key] = nextBaseline;
-    saveState(stateDir, 'chat-baselines', baselines);
-  }
-  return { toWork, toPersonal, conflicts, deleted };
-}
+    // Accounts that know the same turns can still disagree about the folder, for example after a worktree was cleaned up.
+    const current = copies.filter((copy) => !isBehind(copy));
+    const samePlace = current.every(({ facts }) => facts.cwd === newest.facts.cwd && facts.worktreePath === newest.facts.worktreePath);
+    const { rank } = /** @type {ReturnType<typeof createPlaces>} */ (places.get(newest.id));
+    const place = samePlace ? newest : current.reduce((best, copy) => rank(copy.facts) > rank(best.facts) ? copy : best, newest);
+    const badPlace = (facts) => !samePlace && rank(facts) < rank(place.facts);
+    const focus = Math.max(0, ...copies.map((copy) => Number(copy.facts.lastFocusedAt) || 0));
+    const newestRecord = cached(() => portable(readRecord(newest.file)));
 
-export function syncDesktopSessionRecordsMany(profiles, options = {}) {
-  const ids = Object.keys(profiles);
-  const copied = Object.fromEntries(ids.map((id) => [id, 0]));
-  let conflicts = 0;
-  let deleted = 0;
-  for (let i = 0; i < ids.length; i++) {
-    for (let j = i + 1; j < ids.length; j++) {
-      const result = syncDesktopSessionRecords(profiles[ids[i]], profiles[ids[j]], options);
-      copied[ids[j]] += result.toWork;
-      copied[ids[i]] += result.toPersonal;
-      conflicts += result.conflicts;
-      deleted += result.deleted;
-    }
-  }
-  return { copied, conflicts, deleted };
-}
-
-// Reads the checked-out branch straight from .git/HEAD (no git process, no event loop blocking).
-// Follows the `gitdir:` pointer of linked worktrees. Returns null for detached HEAD or non-repos.
-export function checkedOutBranch(worktreePath) {
-  if (!worktreePath || !fs.existsSync(worktreePath)) return null;
-  try {
-    let directory = path.resolve(worktreePath);
-    for (;;) {
-      const dotGit = path.join(directory, '.git');
-      const stat = fs.statSync(dotGit, { throwIfNoEntry: false });
-      if (stat) {
-        let gitDir = dotGit;
-        if (stat.isFile()) {
-          const match = fs.readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+?)\s*$/m);
-          if (!match) return null;
-          gitDir = path.resolve(directory, match[1]);
-        }
-        const head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-        const ref = head.match(/^ref:\s*refs\/heads\/(.+)$/);
-        return ref ? ref[1].trim() : null;
-      }
-      const parent = path.dirname(directory);
-      if (parent === directory) return null;
-      directory = parent;
-    }
-  } catch { return null; }
-}
-
-const finiteNumber = (value) => typeof value === 'number' ? Number.isFinite(value) : (value !== null && value !== '' && Number.isFinite(Number(value)));
-const strictlyNewer = (source, target) => finiteNumber(source) && finiteNumber(target) && Number(source) > Number(target);
-const unchanged = (before, after) => before.size === after.size && before.mtimeMs === after.mtimeMs;
-
-// Call only after both Desktop profiles exit. Live Desktop workers can rewrite
-// these pointers from memory, including stale empty records.
-/** @param {string} personalProfile @param {string} workProfile @param {{ targetProfile?: string, errors?: any[], stateDir?: string }} [options] */
-export function repairEmptyDesktopSessionRecords(personalProfile, workProfile, { targetProfile = 'both', errors, stateDir } = {}) {
-  const personal = profileFiles(personalProfile);
-  const work = profileFiles(workProfile);
-  const pairs = [];
-  for (const [file, personalFile] of personal) {
-    if (work.has(file)) pairs.push([personalFile, work.get(file)]);
-  }
-  let repaired = 0;
-  for (const [personalFile, workFile] of pairs) {
-    let temp = null;
-    try {
-      const records = [personalFile, workFile].map((file) => {
-        try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-        catch (error) { if (error instanceof SyntaxError) return null; throw error; }
-      });
-      const [personalRecord, workRecord] = records;
-      if (!personalRecord || !workRecord || personalRecord.sessionId !== workRecord.sessionId) continue;
-      const complete = (record) => typeof record.cliSessionId === 'string' &&
-        /^[0-9a-f-]{36}$/i.test(record.cliSessionId) && Number(record.completedTurns) > 0;
-      const empty = (record) => !record.cliSessionId && !(Number(record.completedTurns) > 0);
-      const source = complete(personalRecord) && empty(workRecord) ? personalFile
-        : complete(workRecord) && empty(personalRecord) ? workFile : null;
-      if (!source) continue;
-      const target = source === personalFile ? workFile : personalFile;
-      if (targetProfile !== 'both' && targetProfile !== (target === personalFile ? 'personal' : 'work')) continue;
-      const sourceRecord = source === personalFile ? personalRecord : workRecord;
-      const targetRecord = source === personalFile ? workRecord : personalRecord;
-      if (!strictlyNewer(sourceRecord.lastActivityAt, targetRecord.lastActivityAt)) continue;
-      const before = fs.statSync(source);
-      temp = `${target}.sync-${crypto.randomUUID()}.tmp`;
-      fs.copyFileSync(source, temp, fs.constants.COPYFILE_EXCL);
-      if (!unchanged(before, fs.statSync(source))) continue;
-      const copied = JSON.parse(fs.readFileSync(temp, 'utf8'));
-      const checkedOut = checkedOutBranch(copied.worktreePath);
-      if (checkedOut && copied.branch !== checkedOut) {
-        copied.branch = checkedOut;
-        fs.writeFileSync(temp, JSON.stringify(copied));
-      }
-      createBackup(target, '', { stateDir });
-      fs.renameSync(temp, target);
-      repaired++;
-    } catch (error) { recordError({ errors }, personalFile, error); }
-    finally { if (temp) fs.rmSync(temp, { force: true }); }
-  }
-  return repaired;
-}
-
-// Call only while target Desktop profile is closed. A pointer with fewer turns
-// can keep showing an incomplete transcript even when both profiles share JSONL.
-/** @param {string} personalProfile @param {string} workProfile @param {{ targetProfile?: string, errors?: any[], stateDir?: string, preferLatestTranscript?: boolean }} [options] */
-export function repairStaleDesktopSessionRecords(personalProfile, workProfile, { targetProfile = 'both', errors, stateDir, preferLatestTranscript = false } = {}) {
-  const personal = profileFiles(personalProfile);
-  const work = profileFiles(workProfile);
-  let repaired = 0;
-  for (const [name, personalFile] of personal) {
-    const workFile = work.get(name);
-    let personalRecord, workRecord;
-    try {
-      if (!workFile) continue;
-      personalRecord = JSON.parse(fs.readFileSync(personalFile, 'utf8'));
-      workRecord = JSON.parse(fs.readFileSync(workFile, 'utf8'));
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) recordError({ errors }, personalFile, error);
-      continue;
-    }
-    if (!personalRecord.sessionId || personalRecord.sessionId !== workRecord.sessionId) continue;
-    for (const [source, target, sourceRecord, targetRecord, targetName] of [
-      [personalFile, workFile, personalRecord, workRecord, 'work'],
-      [workFile, personalFile, workRecord, personalRecord, 'personal'],
-    ]) {
-      if (targetProfile !== 'both' && targetProfile !== targetName) continue;
-      const sourceTurns = Number(sourceRecord.completedTurns) || 0;
-      const targetTurns = Number(targetRecord.completedTurns) || 0;
-      if (sourceTurns <= targetTurns || sourceTurns <= 0 ||
-          !strictlyNewer(sourceRecord.lastActivityAt, targetRecord.lastActivityAt) ||
-          !/^[0-9a-f-]{36}$/i.test(sourceRecord.cliSessionId || '')) continue;
-      if (targetTurns > 0 && sourceRecord.cliSessionId !== targetRecord.cliSessionId && !preferLatestTranscript) continue;
-      const temp = `${target}.sync-${crypto.randomUUID()}.tmp`;
-      try {
-        const before = fs.statSync(source);
-        fs.copyFileSync(source, temp, fs.constants.COPYFILE_EXCL);
-        if (!unchanged(before, fs.statSync(source))) continue;
-        const copied = JSON.parse(fs.readFileSync(temp, 'utf8'));
-        const branch = checkedOutBranch(copied.worktreePath);
-        if (branch && copied.branch !== branch) {
-          copied.branch = branch;
-          fs.writeFileSync(temp, JSON.stringify(copied));
-        }
-        createBackup(target, 'stale', { stateDir });
-        fs.renameSync(temp, target);
-        repaired++;
-      } catch (error) { recordError({ errors }, target, error); }
-      finally { fs.rmSync(temp, { force: true }); }
-    }
-  }
-  return repaired;
-}
-
-// Call only while this profile is closed; Desktop otherwise rewrites records
-// from memory. A stale branch can make an otherwise valid chat fail to open.
-// Covers every active session folder of the profile.
-/** @param {string} profilePath @param {{ errors?: any[], stateDir?: string }} [options] */
-export function alignDesktopSessionBranches(profilePath, { errors, stateDir } = {}) {
-  let aligned = 0;
-  for (const leaf of activeSessionLeaves(profilePath)) {
-    for (const name of fs.readdirSync(leaf)) {
-      if (!POINTER.test(name)) continue;
-      const file = path.join(leaf, name);
-      const temp = `${file}.sync-${crypto.randomUUID()}.tmp`;
-      try {
-        let record;
-        try { record = JSON.parse(fs.readFileSync(file, 'utf8')); }
-        catch (error) { if (error instanceof SyntaxError) continue; throw error; }
-        if (!record.cliSessionId || !(Number(record.completedTurns) > 0)) continue;
-        const branch = checkedOutBranch(record.worktreePath);
-        if (!branch || !record.branch || branch === record.branch) continue;
-        createBackup(file, 'branch', { stateDir });
-        record.branch = branch;
-        fs.writeFileSync(temp, JSON.stringify(record));
-        fs.renameSync(temp, file);
-        aligned++;
-      } catch (error) { recordError({ errors }, file, error); }
-      finally { fs.rmSync(temp, { force: true }); }
-    }
-  }
-  return aligned;
-}
-
-// Run only while Work Desktop is closed. Its in-memory session index otherwise
-// overwrites edited pointers. Personal's archive state controls shared visibility.
-/** @param {string} personalProfile @param {string} workProfile @param {{ errors?: any[], stateDir?: string }} [options] */
-export function reconcileWorkSessionRecords(personalProfile, workProfile, { errors, stateDir } = {}) {
-  const personal = profileFiles(personalProfile);
-  const work = profileFiles(workProfile);
-  let updated = 0;
-  for (const [name, source] of personal) {
-    const target = work.get(name);
-    if (!target) continue;
-    const temp = `${target}.sync-${crypto.randomUUID()}.tmp`;
-    try {
-      // Stat both files before reading them; compare again right before the rename.
-      const sourceBefore = fs.statSync(source);
-      const targetBefore = fs.statSync(target);
-      let personalRecord, workRecord;
-      try {
-        personalRecord = JSON.parse(fs.readFileSync(source, 'utf8'));
-        workRecord = JSON.parse(fs.readFileSync(target, 'utf8'));
-      } catch (error) { if (error instanceof SyntaxError) continue; throw error; }
-      const merged = { ...workRecord };
-      if (typeof personalRecord.isArchived === 'boolean') merged.isArchived = personalRecord.isArchived;
-      const personalTurns = Number(personalRecord.completedTurns) || 0;
-      const workTurns = Number(workRecord.completedTurns) || 0;
-      if (personalTurns > workTurns || (personalTurns === workTurns &&
-          Number(personalRecord.lastActivityAt) > Number(workRecord.lastActivityAt))) {
-        for (const field of ['completedTurns', 'lastActivityAt', 'lastAssistantUuid',
-          'postTurnSummary', 'postTurnSummaryFor', 'latestUserFrameAt']) {
-          if (field in personalRecord) merged[field] = personalRecord[field];
-        }
-      }
-      if (JSON.stringify(merged) === JSON.stringify(workRecord)) continue;
-      fs.writeFileSync(temp, JSON.stringify(merged));
-      if (!unchanged(sourceBefore, fs.statSync(source)) || !unchanged(targetBefore, fs.statSync(target))) continue;
-      createBackup(target, 'reconcile', { stateDir });
-      fs.renameSync(temp, target);
-      updated++;
-    } catch (error) { recordError({ errors }, target, error); }
-    finally { fs.rmSync(temp, { force: true }); }
-  }
-  return updated;
-}
-
-export function findWindowsDesktopProfiles(local = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')) {
-  if (process.platform !== 'win32') throw new Error('Desktop session sync currently supports Windows.');
-  const packages = path.join(local, 'Packages');
-  let entries;
-  try { entries = fs.readdirSync(packages, { withFileTypes: true }); }
-  catch (error) {
-    if (error.code === 'ENOENT') throw new Error(`Claude Desktop packages folder not found: ${packages}`);
-    throw error;
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !/^Claude_/.test(entry.name)) continue;
-    const root = path.join(packages, entry.name, 'LocalCache');
-    const publisher = entry.name.slice(entry.name.lastIndexOf('_') + 1).toLowerCase();
-    const migratedPersonal = path.join(local, 'Claude-Data', `claude_${publisher}`);
-    const legacyPersonal = path.join(root, 'Roaming', 'Claude');
-    const personal = fs.existsSync(path.join(migratedPersonal, 'claude-code-sessions'))
-      ? migratedPersonal : legacyPersonal;
-    const legacyWork = path.join(root, 'Local', 'ClaudeProfiles', 'Work');
-    const currentWork = path.join(local, 'ClaudeProfiles', 'Work');
-    const work = fs.existsSync(path.join(legacyWork, 'claude-code-sessions'))
-      ? legacyWork : currentWork;
-    if (fs.existsSync(path.join(personal, 'claude-code-sessions'))) {
-      const profiles = { personal };
-      if (fs.existsSync(path.join(work, 'claude-code-sessions'))) profiles.work = work;
-      const addExtras = (directory) => {
-        if (!fs.existsSync(directory)) return;
-        for (const extra of fs.readdirSync(directory, { withFileTypes: true })) {
-          if (!extra.isDirectory() || extra.name.toLowerCase() === 'work') continue;
-          const id = extra.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-          const profile = path.join(directory, extra.name);
-          if (!id || Object.hasOwn(profiles, id)) continue;
-          try { sessionLeaves(profile); profiles[id] = profile; }
-          catch (error) {
-            // A profile without Code sessions yet is expected; anything else is worth a log line.
-            if (error.code !== 'NO_SESSION_FOLDER') console.warn(`Skipping Desktop profile ${profile}: ${error.message}`);
-          }
-        }
+    /** The record for one account: `own` is what it has now, null when it has none or cannot read it. */
+    const compose = (own, behind, { repair, head }) => {
+      const next = own && !behind ? { ...own } : { ...newestRecord(name) };
+      if (own && behind) for (const [field, value] of Object.entries(own)) if (OWN.test(field)) next[field] = value;
+      for (const kind of KINDS) if (agreed[kind]) put(next, CHOICES[kind].fields, agreed[kind]);
+      if (badPlace(next)) put(next, PLACE, place.facts);
+      const branch = head(next);
+      if (branch && branch !== next.branch) put(next, ['branch', 'lastWorktreeBranch'], { branch });
+      const repaired = repair(next);
+      if (repaired) put(next, PLACE, repaired);
+      if (focus) next.lastFocusedAt = focus;
+      return next;
+    };
+    /** `chat`: the copy this record replaces, null for a new one. Does nothing when Desktop saved the chat in the meantime. */
+    const write = (id, file, chat, record) => {
+      const stillValid = () => {
+        const stat = fs.statSync(file, { throwIfNoEntry: false });
+        return chat ? stat?.size === chat.size && stat.mtimeMs === chat.mtimeMs : !stat;
       };
-      addExtras(path.join(root, 'Local', 'ClaudeProfiles'));
-      addExtras(path.join(local, 'ClaudeProfiles'));
-      return profiles;
+      if (!chat) fs.mkdirSync(path.dirname(file), { recursive: true }); // an account that has just signed in
+      if (!writeFileAtomic(file, JSON.stringify(record), { stillValid })) return;
+      const at = now();
+      windowNote(id, name).at = at;
+      views.get(id).chats.set(name, { name, file, size: 0, mtimeMs: at, facts: record, damaged: false });
+      result[chat ? 'updated' : 'copied'][id]++;
+    };
+    /** Does an account list this transcript under another name, for example opened there from the terminal?
+     * @param {import('./desktop-profiles.js').ProfileChats} view @param {Record<string, any>} facts */
+    const listed = (view, { cliSessionId, adoptedFrom, adoptedFromOtherSurface }) => !!cliSessionId && [...view.chats.values()].some((other) =>
+      other.name !== name && (other.facts?.cliSessionId === cliSessionId ||
+        ((adoptedFrom || adoptedFromOtherSurface) && other.facts?.priorCliSessionIds?.includes(cliSessionId))));
+
+    /** An older copy with a transcript the newer one does not continue: list that transcript as a chat of its own first. */
+    const keepTranscript = (copy) => {
+      const { cliSessionId } = copy.facts;
+      if (!cliSessionId || cliSessionId === newest.facts.cliSessionId || newest.facts.priorCliSessionIds?.includes(cliSessionId) || !(Number(copy.facts.completedTurns) > 0)) return;
+      const own = `local_${cliSessionId}.json`;
+      if (names.has(own) || [...views.values()].some((view) => view.deleted.has(cliSessionId.toLowerCase()) || listed(view, { cliSessionId }))) return;
+      const title = `${copy.facts.title || newest.facts.title || 'Untitled session'} (${copy.id} branch)`;
+      writeFileAtomic(path.join(path.dirname(copy.file), own),
+        JSON.stringify({ ...portable(readRecord(copy.file)), sessionId: `local_${cliSessionId}`, title, titleSource: 'user', titleSetAtMs: time }));
+      names.add(own);
+      result.branches++;
+    };
+
+    for (const id of targets) {
+      const view = views.get(id);
+      const spots = places.get(id);
+      const started = startedAt[id];
+      if (!view || !spots || (started && time - started < LOADING_MS)) continue;
+      const chat = view.chats.get(name);
+      const file = chat?.file || path.join(view.leaf, name);
+      try {
+        if (!chat) {
+          if (!hasConversation(newest.facts) || newest.facts.sessionId !== name.slice(0, -'.json'.length) || view.deleted.has(uuid) || listed(view, newest.facts)) continue;
+          write(id, file, null, compose(null, true, spots));
+        } else if (chat.damaged) {
+          if (!hasConversation(newest.facts) || time - chat.mtimeMs < DAMAGED_MS) continue;
+          createBackup(file, 'damaged', { stateDir });
+          write(id, file, chat, compose(null, true, spots));
+        } else if (chat.facts) {
+          const copy = { id, ...chat, facts: chat.facts };
+          const behind = isBehind(copy);
+          const choices = outdated(copy.facts);
+          const head = started ? null : spots.head(copy.facts);
+          const lost = !!spots.repair(copy.facts);
+          if (!behind && !choices.length && !lost && !badPlace(copy.facts) && (!head || head === copy.facts.branch)) continue;
+          if (time - copy.mtimeMs < settleMs && (started || !choices.length)) continue;
+          if (behind) keepTranscript(copy);
+          const own = readRecord(file);
+          const next = compose(own, behind, spots);
+          if (JSON.stringify(next) === JSON.stringify(own)) continue;
+          // Progress in the same conversation replaces nothing worth keeping; anything else can be looked up later.
+          const turnsLost = Number(copy.facts.completedTurns) > Number(newest.facts.completedTurns);
+          if (choices.length || lost || (behind && (turnsLost || copy.facts.cliSessionId !== newest.facts.cliSessionId))) {
+            createBackup(file, 'sync', { stateDir, content: JSON.stringify(portable(own)) });
+          }
+          write(id, file, chat, next);
+        }
+      } catch (error) { report(file, error); }
     }
+  };
+
+  for (const name of names) {
+    try { syncChat(name); } catch (error) { report(name, error); }
   }
-  throw new Error('Personal Claude Desktop profile was not found.');
+  for (const id of views.keys()) {
+    if (startedAt[id]) result.waiting[id] = Object.keys(state.windows[id] || {}).filter((name) => unseen(id, name)).length;
+  }
+  if (JSON.stringify(state) !== savedText || !saved) saveState(stateDir, 'chat-sync', state);
+  return result;
 }

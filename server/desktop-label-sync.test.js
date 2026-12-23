@@ -3,219 +3,236 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ClassicLevel } from 'classic-level';
-import { listBackups } from './sync-support.js';
-import { syncMergedDesktopLabels, syncMergedDesktopLabelsMany, desktopLabelSnapshot, desktopLabelSyncStatus,
-  encodeLocalStorageValue, decodeLocalStorageValue } from './desktop-label-sync.js';
+import { createBackup, listBackups } from './sync-support.js';
+import { desktopStartedAt } from './desktop-running.js';
+import { syncDesktopSidebars, desktopLabelSyncStatus, encodeLocalStorageValue, decodeLocalStorageValue } from './desktop-label-sync.js';
+import { openStore, signOut, storeKey, writeSidebar } from './test-sidebar.js';
 
-// Keep sync state out of the real home folder.
-const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-label-state-'));
-process.env.DASHBOARD_SYNC_STATE_DIR = stateDir;
-test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
-const desktopLabelFingerprint = (profile) => JSON.stringify(desktopLabelSnapshot(profile));
-
-test('merges independent Desktop categories into both closed profiles', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-label-merge-'));
-  try {
-    const prefix = Buffer.from('_https://claude.ai\0', 'latin1');
-    const setup = async (name, groups, assignments) => {
-      const profile = path.join(root, name);
-      const scope = `${name}-scope`;
-      const leaf = path.join(profile, 'claude-code-sessions', scope, 'device');
+/** Runs `use` with closed Desktop profiles in a temporary folder. */
+async function withProfiles(use) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sidebar-'));
+  const stateDir = path.join(root, 'state');
+  const configOf = (id) => path.join(root, id, 'claude_desktop_config.json');
+  const world = {
+    stateDir, configOf, profiles: {},
+    async add(id, { groups = [], assignments = {}, chats = ['a', 'b', 'c'], owner, sections } = {}) {
+      const scope = `${id}-account/org`;
+      const leaf = path.join(root, id, 'claude-code-sessions', `${id}-account`, 'org');
       fs.mkdirSync(leaf, { recursive: true });
-      for (const id of ['a', 'b', 'c', 'd']) fs.writeFileSync(path.join(leaf, `local_${id}.json`),
-        JSON.stringify({ sessionId: `local_${id}`, title: id }));
-      const state = { groups, assignments, order: {} };
-      const sections = [{ id: 'pinned', kind: 'pinned', order: 0 },
-        ...groups.map((group, index) => ({ id: group.id, kind: 'manual', name: group.name,
-          order: index + 1, members: [] })),
-        { id: 'sessions', kind: 'sessions', order: groups.length + 1 }];
-      fs.writeFileSync(path.join(profile, 'claude_desktop_config.json'), JSON.stringify({ preferences: {
-        epitaxyPrefs: { 'dframe-group-scopes': { [scope]: state },
-          'dframe-code-sections': { [scope]: { sections } } } } }));
-      const db = new ClassicLevel(path.join(profile, 'Local Storage', 'leveldb'),
-        { keyEncoding: 'buffer', valueEncoding: 'buffer' });
-      await db.open();
-      const put = (key, value) => db.put(Buffer.concat([prefix, Buffer.from([1, ...Buffer.from(key)])]),
-        Buffer.concat([Buffer.from([1]), Buffer.from(typeof value === 'string' ? value : JSON.stringify(value))]));
-      await put('ccd-sync-owner', scope);
-      await put('dframe-store', { version: 1, state: { customGroupsByScope: { [scope]: state },
-        codeSidebarByScope: { [scope]: { sections } } } });
-      await put('LSS-persisted.dframe-group-scopes', { value: { [scope]: state }, timestamp: 0 });
-      await put('LSS-persisted.dframe-code-sections', { value: { [scope]: { sections } }, timestamp: 0 });
+      for (const chat of chats) fs.writeFileSync(path.join(leaf, `local_${chat}.json`), JSON.stringify({ sessionId: `local_${chat}`, title: chat }));
+      await writeSidebar(path.join(root, id), scope, { groups, assignments, owner, sections });
+      world.profiles[id] = path.join(root, id);
+    },
+    read(id) {
+      const prefs = JSON.parse(fs.readFileSync(configOf(id), 'utf8')).preferences.epitaxyPrefs;
+      const scope = `${id}-account/org`;
+      const { groups, assignments } = prefs['dframe-group-scopes'][scope];
+      return { groups: groups.map((group) => group.name), sections: prefs['dframe-code-sections'][scope].sections.map((section) => section.name || section.id),
+        chats: Object.fromEntries(Object.entries(assignments).map(([chat, group]) => [chat.slice('code:local_'.length), groups.find((entry) => entry.id === group)?.name])) };
+    },
+    /** Changes the sidebar the way a running Claude mirrors it to its settings file. */
+    edit(id, change) {
+      const config = JSON.parse(fs.readFileSync(configOf(id), 'utf8'));
+      const scope = `${id}-account/org`;
+      change(config.preferences.epitaxyPrefs['dframe-group-scopes'][scope], config.preferences.epitaxyPrefs['dframe-code-sections'][scope]);
+      fs.writeFileSync(configOf(id), JSON.stringify(config));
+      const later = new Date(Date.now() + 5000 * (world.edits = (world.edits || 0) + 1));
+      fs.utimesSync(configOf(id), later, later);
+    },
+    async store(id) {
+      const db = await openStore(path.join(root, id), { createIfMissing: false });
+      const get = async (name) => decodeLocalStorageValue(await db.get(storeKey(name)));
+      const [store, pending] = [JSON.parse(await get('dframe-store')).state, await get('ccd-sync-pending:ccd/dframe-store')];
       await db.close();
-      return profile;
-    };
-    const personal = await setup('personal', [{ id: 'trip-p', name: 'viagens' }],
-      { 'code:local_a': 'trip-p' });
-    const work = await setup('work', [{ id: 'trip-w', name: 'viagens' }, { id: 'gaming', name: 'gaming' }],
-      { 'code:local_b': 'trip-w', 'code:local_c': 'gaming' });
-    await syncMergedDesktopLabels(personal, work, { targetProfile: 'work' });
-    const personalBefore = JSON.parse(fs.readFileSync(path.join(personal, 'claude_desktop_config.json')));
-    assert.deepEqual(personalBefore.preferences.epitaxyPrefs['dframe-group-scopes']['personal-scope'].groups
-      .map((group) => group.name), ['viagens']);
-    await syncMergedDesktopLabels(personal, work);
-    for (const profile of [personal, work]) {
-      const config = JSON.parse(fs.readFileSync(path.join(profile, 'claude_desktop_config.json')));
-      const scope = path.basename(profile) + '-scope';
-      const state = config.preferences.epitaxyPrefs['dframe-group-scopes'][scope];
-      assert.deepEqual(state.groups.map((group) => group.name), ['viagens', 'gaming']);
-      assert.deepEqual(state.assignments, { 'code:local_a': 'trip-p',
-        'code:local_b': 'trip-p', 'code:local_c': 'gaming' });
-    }
-    assert.equal(desktopLabelFingerprint(personal), desktopLabelFingerprint(work));
-    const third = await setup('third', [{ id: 'third-project', name: 'Third project' }],
-      { 'code:local_c': 'third-project' });
-    const conflicted = await syncMergedDesktopLabelsMany({ personal, work, third });
-    assert.deepEqual(conflicted.conflicts.map((conflict) => conflict.chat), ['code:local_c']);
-    const thirdConfigPath = path.join(third, 'claude_desktop_config.json');
-    const thirdConfig = JSON.parse(fs.readFileSync(thirdConfigPath, 'utf8'));
-    const thirdState = thirdConfig.preferences.epitaxyPrefs['dframe-group-scopes']['third-scope'];
-    thirdState.assignments = { 'code:local_d': 'third-project' };
-    fs.writeFileSync(thirdConfigPath, JSON.stringify(thirdConfig));
-    const thirdTitlePath = path.join(third, 'claude-code-sessions', 'third-scope', 'device', 'local_a.json');
-    fs.writeFileSync(thirdTitlePath, JSON.stringify({ sessionId: 'local_a', title: 'Shared title' }));
-    fs.utimesSync(thirdTitlePath, new Date('2030-01-01'), new Date('2030-01-01'));
-    await syncMergedDesktopLabelsMany({ personal, work, third });
-    assert.equal(desktopLabelFingerprint(personal), desktopLabelFingerprint(third));
-    assert.equal(desktopLabelFingerprint(work), desktopLabelFingerprint(third));
-    for (const profile of [personal, work, third]) {
-      const titlePath = path.join(profile, 'claude-code-sessions', `${path.basename(profile)}-scope`, 'device', 'local_a.json');
-      assert.equal(JSON.parse(fs.readFileSync(titlePath, 'utf8')).title, 'Shared title');
-    }
-    const workTitlePath = path.join(work, 'claude-code-sessions', 'work-scope', 'device', 'local_a.json');
-    fs.writeFileSync(workTitlePath, JSON.stringify({ sessionId: 'local_a', title: 'Renamed in Work' }));
-    fs.utimesSync(workTitlePath, new Date('2031-01-01'), new Date('2031-01-01'));
-    await syncMergedDesktopLabelsMany({ personal, work, third }, { targetIds: ['third'] });
-    assert.equal(JSON.parse(fs.readFileSync(thirdTitlePath, 'utf8')).title, 'Renamed in Work');
-    const personalTitlePath = path.join(personal, 'claude-code-sessions', 'personal-scope', 'device', 'local_a.json');
-    assert.equal(JSON.parse(fs.readFileSync(personalTitlePath, 'utf8')).title, 'Shared title');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('copies sidebar groups and chat titles into corresponding profile scope', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-label-sync-'));
-  try {
-    const [personal, work] = ['personal', 'work'].map((name) => path.join(root, name));
-    const setup = (profile, scope, filename, title, groups) => {
-      const leaf = path.join(profile, 'claude-code-sessions', scope, 'device');
-      fs.mkdirSync(leaf, { recursive: true });
-      fs.writeFileSync(path.join(leaf, filename), JSON.stringify({
-        sessionId: 'shared-session',
-        cliSessionId: scope === 'personal-scope' ? 'personal-cli-session' : undefined,
-        title,
-      }));
-      const group = { id: 'cg-1', name: 'Project' };
-      const config = { preferences: { epitaxyPrefs: {
-        'dframe-group-scopes': groups ? { [scope]: { groups: [group], assignments: { [`code:${filename.slice(0, -5)}`]: group.id }, order: { [group.id]: [`code:${filename.slice(0, -5)}`] } } } : {},
-        'dframe-code-sections': { [scope]: { sections: groups
-          ? [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: group.id, kind: 'manual', name: group.name, order: 1, members: [] }, { id: 'sessions', kind: 'sessions', order: 2 }]
-          : [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: 'sessions', kind: 'sessions', order: 1 }] } },
-      } } };
-      fs.writeFileSync(path.join(profile, 'claude_desktop_config.json'), JSON.stringify(config));
-    };
-    setup(personal, 'personal-scope', 'local_111.json', 'Same title', true);
-    setup(work, 'work-scope', 'local_222.json', 'Old title', false);
-    const db = new ClassicLevel(path.join(work, 'Local Storage', 'leveldb'),
-      { keyEncoding: 'buffer', valueEncoding: 'buffer' });
-    await db.open();
-    const prefix = Buffer.from('_https://claude.ai\0', 'latin1');
-    const put = (key, value) => db.put(Buffer.concat([prefix, Buffer.concat([Buffer.from([1]), Buffer.from(key)])]),
-      Buffer.concat([Buffer.from([1]), Buffer.from(typeof value === 'string' ? value : JSON.stringify(value))]));
-    await put('ccd-sync-owner', 'work-scope');
-    await put('dframe-store', { version: 1, state: { customGroupsByScope: { 'work-scope': { groups: [], assignments: {}, order: {} } }, codeSidebarByScope: { 'work-scope': { sections: [{ id: 'sessions', kind: 'sessions' }] } } } });
-    await put('LSS-persisted.dframe-group-scopes', { value: {}, tabId: '', timestamp: 0 });
-    await put('LSS-persisted.dframe-code-sections', { value: { 'work-scope': { sections: [] } }, tabId: '', timestamp: 0 });
-    await db.close();
-    const personalRecord = path.join(personal, 'claude-code-sessions', 'personal-scope', 'device', 'local_111.json');
-    fs.utimesSync(personalRecord, new Date(Date.now() + 1000), new Date(Date.now() + 1000));
-    const first = await syncMergedDesktopLabels(personal, work, { targetProfile: 'work' });
-    assert.deepEqual([first.titles, first.groups, first.assignments, first.updated], [1, 1, 1, 1]);
-    const config = JSON.parse(fs.readFileSync(path.join(work, 'claude_desktop_config.json')));
-    const prefs = config.preferences.epitaxyPrefs;
-    assert.equal(prefs['dframe-group-scopes']['work-scope'].groups[0].name, 'Project');
-    assert.equal(prefs['dframe-group-scopes']['work-scope'].assignments['code:local_222'], 'cg-1');
-    assert.deepEqual(prefs['dframe-group-scopes']['work-scope'].order['cg-1'], ['code:local_222']);
-    assert.equal(prefs['dframe-code-sections']['work-scope'].sections[1].name, 'Project');
-    assert.equal(JSON.parse(fs.readFileSync(path.join(work, 'claude-code-sessions', 'work-scope', 'device', 'local_222.json'))).title, 'Same title');
-    const saved = new ClassicLevel(path.join(work, 'Local Storage', 'leveldb'),
-      { keyEncoding: 'buffer', valueEncoding: 'buffer', createIfMissing: false });
-    await saved.open();
-    const get = async (key) => (await saved.get(Buffer.concat([prefix, Buffer.concat([Buffer.from([1]), Buffer.from(key)])]))).subarray(1).toString();
-    const store = JSON.parse(await get('dframe-store'));
-    assert.equal(store.state.customGroupsByScope['work-scope'].groups[0].name, 'Project');
-    assert.equal(store.state.codeSidebarByScope['work-scope'].sections[1].name, 'Project');
-    assert.equal(await get('ccd-sync-pending:ccd/dframe-store'), 'work-scope');
-    await saved.close();
-    assert.equal(desktopLabelFingerprint(personal), desktopLabelFingerprint(work));
-    const second = await syncMergedDesktopLabels(personal, work, { targetProfile: 'work' });
-    assert.deepEqual([second.titles, second.updated], [0, 0]);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-async function makeProfile(root, name, { owner = `${name}-scope`, chats = ['a'], groups = [], assignments = {}, withDb = true, sectionsEntry } = {}) {
-  const prefix = Buffer.from('_https://claude.ai\0', 'latin1');
-  const profile = path.join(root, name);
-  const scope = `${name}-scope`;
-  const leaf = path.join(profile, 'claude-code-sessions', scope, 'device');
-  fs.mkdirSync(leaf, { recursive: true });
-  for (const id of chats) fs.writeFileSync(path.join(leaf, `local_${id}.json`), JSON.stringify({ sessionId: `local_${id}`, title: id }));
-  const state = { groups, assignments, order: {} };
-  const sections = [{ id: 'sessions', kind: 'sessions', order: 0 }];
-  fs.writeFileSync(path.join(profile, 'claude_desktop_config.json'), JSON.stringify({ preferences: { epitaxyPrefs: {
-    'dframe-group-scopes': { [scope]: state },
-    'dframe-code-sections': { [scope]: sectionsEntry ?? { sections } } } } }));
-  if (withDb) {
-    const db = new ClassicLevel(path.join(profile, 'Local Storage', 'leveldb'), { keyEncoding: 'buffer', valueEncoding: 'buffer' });
-    await db.open();
-    const put = (key, value) => db.put(Buffer.concat([prefix, Buffer.from([1, ...Buffer.from(key)])]),
-      Buffer.concat([Buffer.from([1]), Buffer.from(typeof value === 'string' ? value : JSON.stringify(value))]));
-    await put('ccd-sync-owner', owner);
-    await put('dframe-store', { version: 1, state: { customGroupsByScope: { [scope]: state }, codeSidebarByScope: { [scope]: { sections } } } });
-    await put('LSS-persisted.dframe-group-scopes', { value: { [scope]: state }, timestamp: 0 });
-    await put('LSS-persisted.dframe-code-sections', { value: { [scope]: { sections } }, timestamp: 0 });
-    await db.close();
-  }
-  return profile;
+      return { store, pending };
+    },
+    sync: (settings = {}) => syncDesktopSidebars(world.profiles, { stateDir, ...settings }),
+  };
+  try { await use(world); }
+  finally { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }); }
 }
 
-test('Personal wins titles, while every profile keeps its own groups', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-personal-labels-'));
-  try {
-    const group = { id: 'personal-group', name: 'Personal project' };
-    const personal = await makeProfile(root, 'personal', { groups: [group], assignments: { 'code:local_a': group.id } });
-    const work = await makeProfile(root, 'work', { groups: [{ id: 'work-group', name: 'Other' }], assignments: { 'code:local_a': 'work-group' } });
-    const third = await makeProfile(root, 'third');
-    const titleFile = (profile) => path.join(profile, 'claude-code-sessions', `${path.basename(profile)}-scope`, 'device', 'local_a.json');
-    fs.writeFileSync(titleFile(personal), JSON.stringify({ sessionId: 'local_a', title: 'Personal title' }));
-    fs.writeFileSync(titleFile(work), JSON.stringify({ sessionId: 'local_a', title: 'Work title' }));
-    fs.utimesSync(titleFile(work), new Date('2030-01-01'), new Date('2030-01-01'));
-    await syncMergedDesktopLabelsMany({ personal, work, third }, { targetIds: ['work', 'third'], sourceId: 'personal', stateDir });
-    for (const profile of [work, third]) {
-      const snapshot = desktopLabelSnapshot(profile);
-      assert.deepEqual(snapshot.groups.map((entry) => entry.name).sort(), ['Other', 'Personal project']);
-      assert.equal(snapshot.assignments.length, 1);
-      assert.equal(JSON.parse(fs.readFileSync(titleFile(profile), 'utf8')).title, 'Personal title');
-    }
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+const trips = { id: 'g-trips', name: 'Trips' };
+const games = { id: 'g-games', name: 'Games' };
 
-test('a chat renamed in another profile is not reverted by the Personal source', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-rename-labels-'));
-  try {
-    const personal = await makeProfile(root, 'personal');
-    const work = await makeProfile(root, 'work');
-    const titleFile = (profile) => path.join(profile, 'claude-code-sessions', `${path.basename(profile)}-scope`, 'device', 'local_a.json');
-    for (const profile of [personal, work]) fs.writeFileSync(titleFile(profile), JSON.stringify({ sessionId: 'local_a', title: 'Old name' }));
-    const run = () => syncMergedDesktopLabelsMany({ personal, work }, { sourceId: 'personal', stateDir });
-    await run(); // establishes the synced baseline
-    fs.writeFileSync(titleFile(work), JSON.stringify({ sessionId: 'local_a', title: 'New name' }));
-    await run();
-    for (const profile of [personal, work]) assert.equal(JSON.parse(fs.readFileSync(titleFile(profile), 'utf8')).title, 'New name');
-    await run(); // stays renamed on the next sync
-    assert.equal(JSON.parse(fs.readFileSync(titleFile(work), 'utf8')).title, 'New name');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
+test('closed accounts get the groups of all accounts, open ones are only read', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id, b: trips.id } });
+  await w.add('work', { groups: [{ id: 'other-id', name: 'trips' }, games], assignments: { b: 'other-id', c: games.id } });
+  const before = fs.readFileSync(w.configOf('personal'), 'utf8');
+  const first = await w.sync({ targets: ['work'] });
+  assert.deepEqual([first.updated, first.groups, first.assignments], [1, 2, 3]);
+  assert.equal(fs.readFileSync(w.configOf('personal'), 'utf8'), before);
+  const merged = { groups: ['Trips', 'Games'], sections: ['pinned', 'Trips', 'Games', 'sessions'], chats: { a: 'Trips', b: 'Trips', c: 'Games' } };
+  assert.deepEqual(w.read('work'), merged);
+  assert.equal(JSON.parse(fs.readFileSync(w.configOf('work'), 'utf8')).other, 'setting');
+  // Claude reads its own database, and must send this version to its server instead of fetching the old one.
+  const { store, pending } = await w.store('work');
+  assert.deepEqual(store.customGroupsByScope['work-account/org'].groups.map((group) => group.name), ['Trips', 'Games']);
+  assert.deepEqual(store.codeSidebarByScope['work-account/org'].sections.map((section) => section.id), ['pinned', 'g-trips', 'g-games', 'sessions']);
+  assert.equal(pending, 'work-account/org');
+  assert.equal((await w.sync()).updated, 1); // Personal is closed now
+  assert.deepEqual(w.read('personal'), merged);
+  assert.equal((await w.sync()).updated, 0);
+}));
+
+test('moves, deletions and names count wherever they were made, although other windows still show the old state', () => withProfiles(async (w) => {
+  for (const id of ['personal', 'work', 'third']) await w.add(id, { groups: [trips, games], assignments: { a: trips.id, b: games.id } });
+  await w.sync();
+  w.edit('work', (state) => { state.assignments['code:local_a'] = games.id; });
+  await w.sync({ targets: ['third'] }); // Personal and Work are open
+  assert.equal(w.read('third').chats.a, 'Games');
+  w.edit('personal', (state, view) => {
+    state.groups = [{ ...games, name: 'Play' }];
+    delete state.assignments['code:local_a'];
+    view.sections = view.sections.filter((section) => section.id !== trips.id);
+  });
+  await w.sync({ targets: ['third'] });
+  assert.deepEqual(w.read('third'), { groups: ['Play'], sections: ['pinned', 'Play', 'sessions'], chats: { a: 'Play', b: 'Play' } });
+  await w.sync();
+  for (const id of ['personal', 'work']) assert.deepEqual(w.read(id), w.read('third'));
+}));
+
+test('one account with damaged settings does not stop the others, and gets its own back when it is closed', () => withProfiles(async (w) => {
+  for (const id of ['personal', 'work', 'third']) await w.add(id, { groups: [trips], assignments: { a: trips.id } });
+  createBackup(w.configOf('third'), '', { stateDir: w.stateDir });
+  fs.writeFileSync(w.configOf('third'), '\0'.repeat(500)); // what a power cut leaves behind
+  w.edit('personal', (state) => { state.assignments['code:local_b'] = trips.id; });
+  const errors = [];
+  await w.sync({ targets: ['work'], errors });
+  assert.equal(w.read('work').chats.b, 'Trips');
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].error, /^third: /);
+  await w.sync();
+  assert.deepEqual(w.read('third'), w.read('personal'));
+  assert.equal(listBackups(w.configOf('third'), 'damaged', { stateDir: w.stateDir }).length, 1);
+}));
+
+test('a store of another account is left alone, without leftovers, and the rest is still written', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id } });
+  await w.add('work', { owner: 'someone-else' });
+  await w.add('third');
+  const before = fs.readFileSync(w.configOf('work'), 'utf8');
+  const errors = [];
+  assert.equal((await w.sync({ errors })).updated, 1);
+  assert.match(errors[0].error, /work: The sidebar store belongs to another account/);
+  assert.equal(fs.readFileSync(w.configOf('work'), 'utf8'), before);
+  assert.deepEqual(w.read('third').groups, ['Trips']);
+  assert.deepEqual(listBackups(path.join(w.profiles.work, 'Local Storage', 'leveldb'), '', { stateDir: w.stateDir }), []);
+}));
+
+test('of several accounts in one profile the signed-in one is written', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id } });
+  await w.add('work');
+  const config = JSON.parse(fs.readFileSync(w.configOf('work'), 'utf8'));
+  const prefs = config.preferences.epitaxyPrefs;
+  prefs['dframe-group-scopes']['old/org'] = { groups: [], assignments: {}, order: {} };
+  prefs['dframe-code-sections']['old/org'] = { sections: [{ id: 'sessions', kind: 'sessions' }] };
+  fs.writeFileSync(w.configOf('work'), JSON.stringify(config));
+  const result = await w.sync({ targets: ['work'] });
+  assert.deepEqual([result.skippedScopes, result.updated], [['work#old/org'], 1]);
+  assert.deepEqual(w.read('work').groups, ['Trips']);
+}));
+
+test('when another account signs in to a profile, only its sidebar is written and waited for', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id } });
+  await w.add('work');
+  const config = JSON.parse(fs.readFileSync(w.configOf('work'), 'utf8'));
+  const prefs = config.preferences.epitaxyPrefs;
+  prefs['dframe-group-scopes']['old/org'] = { groups: [], assignments: {}, order: {} };
+  prefs['dframe-code-sections']['old/org'] = { sections: [{ id: 'sessions', kind: 'sessions' }] };
+  fs.writeFileSync(w.configOf('work'), JSON.stringify(config));
+  fs.writeFileSync(path.join(w.profiles.work, 'config.json'), JSON.stringify({ lastKnownAccountUuid: 'work-account', lastActiveOrgUuid: 'org' }));
+  assert.equal((await w.sync({ targets: ['personal'] })).waiting.work, 1);
+  const result = await w.sync();
+  assert.deepEqual([result.skippedScopes, result.updated, w.read('work').groups], [['work#old/org'], 1, ['Trips']]);
+  assert.equal((await w.sync({ targets: ['personal'] })).waiting.work, 0);
+}));
+
+test('a closed profile nobody is signed in to is left alone, and keeps its groups for the next sign-in', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id } });
+  await w.add('work', { groups: [trips], assignments: { a: trips.id } });
+  await w.sync();
+  await signOut(w.profiles.work);
+  w.edit('personal', (groups) => { groups.assignments['code:local_b'] = trips.id; });
+  const before = fs.readFileSync(w.configOf('work'), 'utf8');
+  const errors = [];
+  assert.equal((await w.sync({ errors })).updated, 0);
+  assert.deepEqual(errors, []);
+  assert.equal(fs.readFileSync(w.configOf('work'), 'utf8'), before);
+  assert.deepEqual(listBackups(path.join(w.profiles.work, 'Local Storage', 'leveldb'), '', { stateDir: w.stateDir }), []);
+  // Signed in again: the window starts with the groups it had, which is not a new decision of the person.
+  await w.sync({ targets: ['personal', 'third'] });
+  assert.deepEqual(w.read('personal').chats, { a: 'Trips', b: 'Trips' });
+}));
+
+test('an account that shows no groups for a while does not bring back its old ones as something new', () => withProfiles(async (w) => {
+  const many = ['one', 'two', 'three', 'four'].map((id) => ({ id: `g-${id}`, name: id }));
+  await w.add('personal', { groups: many, assignments: { a: 'g-one', b: 'g-one' } });
+  await w.add('work', { groups: many, assignments: { a: 'g-one', b: 'g-one' } });
+  await w.sync();
+  const old = fs.readFileSync(w.configOf('work'), 'utf8');
+  w.edit('work', (groups, sections) => { groups.groups = []; groups.assignments = {}; sections.sections = [{ id: 'sessions', kind: 'sessions' }]; });
+  await w.sync({ targets: ['personal'] });
+  w.edit('personal', (groups) => { groups.assignments['code:local_a'] = 'g-two'; });
+  await w.sync({ targets: ['personal'] });
+  fs.writeFileSync(w.configOf('work'), old);
+  await w.sync({ targets: ['personal'] });
+  assert.deepEqual(w.read('personal').chats, { a: 'two', b: 'one' });
+}));
+
+test('chats an account does not have are not listed there, but come along later', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id, b: trips.id } });
+  await w.add('work', { chats: ['a'] });
+  await w.sync();
+  assert.deepEqual(w.read('work').chats, { a: 'Trips' });
+  fs.writeFileSync(path.join(w.profiles.work, 'claude-code-sessions', 'work-account', 'org', 'local_b.json'), '{"sessionId":"local_b"}');
+  await w.sync();
+  assert.deepEqual(w.read('work').chats, { a: 'Trips', b: 'Trips' });
+  assert.deepEqual(w.read('personal').chats, { a: 'Trips', b: 'Trips' });
+}));
+
+test('when accounts disagree before the first sync, the one with the most sorted chats counts', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips, games], assignments: { a: trips.id } });
+  await w.add('work', { groups: [trips, games], assignments: { a: games.id, b: games.id } });
+  await w.sync();
+  assert.deepEqual(w.read('personal').chats, { a: 'Games', b: 'Games' });
+}));
+
+test('terminal and cloud chats stay in their group, but only in the account that lists them', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips, games], assignments: { a: trips.id, b: trips.id, c: games.id } });
+  await w.add('work', { groups: [{ id: 'other-id', name: 'Trips' }] });
+  w.edit('work', (state) => { state.assignments = { 'code:local_cli_1': 'other-id', 'code:session_2': 'other-id', 'code:local_gone': 'other-id' }; });
+  await w.sync();
+  const config = JSON.parse(fs.readFileSync(w.configOf('work'), 'utf8'));
+  assert.deepEqual(config.preferences.epitaxyPrefs['dframe-group-scopes']['work-account/org'].assignments, {
+    'code:local_a': trips.id, 'code:local_b': trips.id, 'code:local_c': games.id, 'code:local_cli_1': trips.id, 'code:session_2': trips.id });
+  assert.deepEqual(w.read('personal').chats, { a: 'Trips', b: 'Trips', c: 'Games' });
+  w.edit('work', (state) => { delete state.assignments['code:session_2']; });
+  await w.sync();
+  assert.deepEqual(w.read('work').chats, { a: 'Trips', b: 'Trips', c: 'Games', cli_1: 'Trips' });
+}));
+
+test('an account that never opened the Code tab is skipped, an unknown sidebar format is reported', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips] });
+  await w.add('work', { sections: 'nope' });
+  await w.add('third');
+  await w.add('fresh');
+  fs.rmSync(w.configOf('fresh'));
+  const errors = [];
+  assert.equal((await w.sync({ errors })).updated, 1);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].error, /work: The Desktop sidebar format has changed/);
+}));
+
+test('an account opened during the sync is not written', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips] });
+  await w.add('work');
+  fs.writeFileSync(path.join(w.profiles.work, 'lockfile'), '');
+  const errors = [];
+  assert.equal((await w.sync({ errors, isClosed: (profile) => desktopStartedAt(profile) === null })).updated, 0);
+  assert.match(errors[0].error, /opened in the meantime/);
+  assert.deepEqual(w.read('work').groups, []);
+}));
 
 test('encodes non-Latin-1 text and emoji round trip', () => {
   for (const text of ['plain', 'café', '你好', 'rocket 🚀']) {
@@ -225,117 +242,4 @@ test('encodes non-Latin-1 text and emoji round trip', () => {
 
 test('label sync reports availability of the optional classic-level package', async () => {
   assert.deepEqual(await desktopLabelSyncStatus(), { available: true });
-});
-
-test('failed validation leaves no LevelDB backup and no config change', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-label-validate-'));
-  try {
-    const personal = await makeProfile(root, 'personal', { groups: [{ id: 'g', name: 'G' }], assignments: { 'code:local_a': 'g' } });
-    const work = await makeProfile(root, 'work', { owner: 'someone-else' });
-    const configPath = path.join(work, 'claude_desktop_config.json');
-    const before = fs.readFileSync(configPath, 'utf8');
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await assert.rejects(syncMergedDesktopLabels(personal, work, { targetProfile: 'work', stateDir }), /does not match its account scope/);
-    }
-    assert.equal(fs.readFileSync(configPath, 'utf8'), before);
-    assert.deepEqual(fs.readdirSync(path.join(work, 'Local Storage')).filter((name) => name.includes('backup')), []);
-    assert.deepEqual(fs.readdirSync(work).filter((name) => name.includes('backup')), []);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('profiles without a sections list do not crash the snapshot', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-label-nosections-'));
-  try {
-    const profile = await makeProfile(root, 'personal', { withDb: false, sectionsEntry: {} });
-    assert.deepEqual(desktopLabelSnapshot(profile).manuals, []);
-    const bad = await makeProfile(root, 'work', { withDb: false, sectionsEntry: { sections: 'nope' } });
-    assert.throws(() => desktopLabelSnapshot(bad), /schema changed/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a rename survives a later newer file on another profile', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-label-title-'));
-  try {
-    const personal = await makeProfile(root, 'personal');
-    const work = await makeProfile(root, 'work');
-    const file = (profile) => path.join(profile, 'claude-code-sessions', `${path.basename(profile)}-scope`, 'device', 'local_a.json');
-    const read = (profile) => JSON.parse(fs.readFileSync(file(profile), 'utf8')).title;
-    await syncMergedDesktopLabels(personal, work, { stateDir });
-    const workRecord = JSON.parse(fs.readFileSync(file(work), 'utf8'));
-    fs.writeFileSync(file(work), JSON.stringify({ ...workRecord, title: 'Renamed' }));
-    fs.utimesSync(file(work), new Date('2030-01-01'), new Date('2030-01-01'));
-    fs.utimesSync(file(personal), new Date('2031-01-01'), new Date('2031-01-01')); // personal touched later, title untouched
-    await syncMergedDesktopLabels(personal, work, { stateDir });
-    assert.equal(read(personal), 'Renamed');
-    assert.equal(read(work), 'Renamed');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('profile with several sidebar scopes syncs the signed-in one and leaves the others alone', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-label-multiscope-'));
-  try {
-    const group = { id: 'g1', name: 'Group' };
-    const personal = await makeProfile(root, 'personal', { groups: [group], assignments: { 'code:local_a': 'g1' } });
-    const work = await makeProfile(root, 'work');
-    // Second, no longer signed-in account in the Work profile.
-    const configPath = path.join(work, 'claude_desktop_config.json');
-    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-    config.preferences.epitaxyPrefs['dframe-group-scopes']['old/org'] = { groups: [], assignments: {}, order: {} };
-    config.preferences.epitaxyPrefs['dframe-code-sections']['old/org'] = { sections: [{ id: 'sessions', kind: 'sessions', order: 0 }] };
-    fs.writeFileSync(configPath, JSON.stringify(config));
-    const oldLeaf = path.join(work, 'claude-code-sessions', 'old', 'device');
-    fs.mkdirSync(oldLeaf, { recursive: true });
-    fs.writeFileSync(path.join(oldLeaf, 'local_z.json'), JSON.stringify({ sessionId: 'local_z', title: 'z' }));
-    assert.ok(desktopLabelSnapshot(work));
-    const result = await syncMergedDesktopLabels(personal, work, { targetProfile: 'work', stateDir });
-    assert.deepEqual(result.skippedScopes, ['work#old/org']);
-    assert.equal(result.updated, 1);
-    const saved = JSON.parse(fs.readFileSync(configPath, 'utf8')).preferences.epitaxyPrefs;
-    assert.equal(saved['dframe-group-scopes']['work-scope'].groups[0].name, 'Group');
-    assert.deepEqual(saved['dframe-group-scopes']['old/org'].groups, []);
-    // Backups go to the dedicated folder, not next to the config.
-    assert.equal(fs.readdirSync(work).some((name) => name.includes('.backup-')), false);
-    assert.ok(listBackups(configPath).length >= 1);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a group created in one profile survives syncing from a Personal that lacks it', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-new-group-'));
-  try {
-    const old = { id: 'old', name: 'Old' };
-    const fresh = { id: 'fresh', name: 'Fresh section' };
-    const personal = await makeProfile(root, 'personal', { groups: [old] });
-    const work = await makeProfile(root, 'work', { groups: [old, fresh] });
-    await syncMergedDesktopLabelsMany({ personal, work }, { targetIds: ['work'], sourceId: 'personal', stateDir });
-    assert.deepEqual(desktopLabelSnapshot(work).groups.map((entry) => entry.name).sort(), ['Fresh section', 'Old']);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a chat moved in the second profile is not reverted by the first profile, even after a partial sync', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-move-'));
-  try {
-    const g = [{ id: 'g1', name: 'One' }, { id: 'g2', name: 'Two' }, { id: 'g3', name: 'Three' }];
-    const personal = await makeProfile(root, 'personal', { groups: g, assignments: { 'code:local_a': 'g1' } });
-    const work = await makeProfile(root, 'work', { groups: g, assignments: { 'code:local_a': 'g1' } });
-    const run = (targetIds) => syncMergedDesktopLabelsMany({ personal, work }, { targetIds, sourceId: 'personal', stateDir });
-    const move = (profile, group) => {
-      const file = path.join(profile, 'claude_desktop_config.json');
-      const config = JSON.parse(fs.readFileSync(file, 'utf8'));
-      config.preferences.epitaxyPrefs['dframe-group-scopes'][`${path.basename(profile)}-scope`].assignments['code:local_a'] = group;
-      fs.writeFileSync(file, JSON.stringify(config));
-      const later = new Date(Date.now() + 5000 * (move.n = (move.n || 0) + 1));
-      fs.utimesSync(file, later, later);
-    };
-    const groupOf = (profile) => desktopLabelSnapshot(profile).assignments.find(([chat]) => chat === 'code:local_a')?.[1];
-    await run(['personal', 'work']);
-    move(work, 'g2');
-    await run(['personal']); // work is open: only personal is written
-    assert.equal(groupOf(personal), 'g2');
-    move(work, 'g3');
-    await run(['personal']);
-    assert.equal(groupOf(personal), 'g3');
-    await run(['personal', 'work']);
-    assert.equal(groupOf(work), 'g3');
-    assert.equal(groupOf(personal), 'g3');
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

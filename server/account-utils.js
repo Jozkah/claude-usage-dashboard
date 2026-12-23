@@ -13,6 +13,14 @@ export function expandHome(p, home = os.homedir()) {
   return p;
 }
 
+/** The accounts of a computer whose list was never saved: Personal, and Work when its folder exists. */
+export function localAccounts(home = os.homedir()) {
+  const list = [{ id: 'personal', name: 'Personal', configDir: path.join(home, '.claude') }];
+  const work = path.join(home, '.claude-work');
+  if (fs.existsSync(work)) list.push({ id: 'work', name: 'Work', configDir: work });
+  return list;
+}
+
 /** Keep only well-formed entries, drop duplicate ids. `dropped` lists what was removed. */
 export function normalizeAccounts(list) {
   const accounts = [];
@@ -55,6 +63,16 @@ export function validateConfigDir(input, existingDirs = [], home = os.homedir())
   return resolved;
 }
 
+/** Limit automatic Claude profile creation to a named folder directly under home. */
+export function newClaudeConfigDir(input, home = os.homedir()) {
+  const resolved = path.resolve(expandHome(String(input || '').trim(), home));
+  if (path.dirname(resolved) !== path.resolve(home) ||
+      !/^\.claude-[a-z0-9][a-z0-9_-]*$/i.test(path.basename(resolved))) {
+    throw new Error('A new Claude folder must be named like ~/.claude-work, directly in your home folder.');
+  }
+  return resolved;
+}
+
 const isPoint = (p) => Array.isArray(p) && p.length === 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]);
 
 /** Sanitize loaded history into null-prototype maps of arrays of [ms, used]. */
@@ -87,6 +105,37 @@ export function sessionFileFresh(pid, mtimeMs, now, maxAgeMs = 12 * 3600e3) {
 export function credentialsExpired(creds, now) {
   const at = Number(creds && creds.expiresAt);
   return Number.isFinite(at) && at > 0 && at < now;
+}
+
+/**
+ * Started from inside a Claude Code session (Claude restarts the dashboard, say), this process gets the account, folder
+ * and server address of that session, and so would every window it opens. Removes them from `env`.
+ */
+export function dropSessionVariables(env) {
+  if (!env.CLAUDECODE) return;
+  for (const name of Object.keys(env)) if (/^(CLAUDE|ANTHROPIC_)/i.test(name)) delete env[name];
+}
+
+/** Where installers on Windows put a tool, often without adding the folder to PATH. Newest version first. */
+function installFolders(tool, env, home) {
+  if (tool !== 'codex') return [path.join(home, tool === 'claude' ? '.local' : `.${tool}`, 'bin')];
+  // The Codex app brings the command line tool along, in one folder per version.
+  const bin = path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'OpenAI', 'Codex', 'bin');
+  const changed = (dir) => fs.statSync(path.join(dir, 'codex.exe'), { throwIfNoEntry: false })?.mtimeMs || 0;
+  try { return fs.readdirSync(bin).map((name) => path.join(bin, name)).sort((a, b) => changed(b) - changed(a)); } catch { return []; }
+}
+
+/**
+ * Environment for a terminal window on Windows that starts `tool` (claude, codex, grok, opencode): `env`, with the folder
+ * of the tool in front of PATH when it is missing there. Null when the tool is not installed.
+ */
+export function terminalEnv(tool, env, home = os.homedir()) {
+  const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH';
+  const dirs = String(env[key] ?? '').split(path.delimiter).filter(Boolean);
+  const holds = (dir, types) => types.some((type) => fs.existsSync(path.join(dir, tool + type)));
+  if (dirs.some((dir) => holds(dir, ['.exe', '.cmd', '.bat']))) return { ...env };
+  const folder = installFolders(tool, env, home).find((dir) => holds(dir, ['.exe']));
+  return folder ? { ...env, [key]: [folder, ...dirs].join(path.delimiter) } : null;
 }
 
 /**

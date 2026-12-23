@@ -4,6 +4,12 @@ import { priceFor, costOf, LONG_PROMPT, FLAT_LONG_CONTEXT, PRICED_MODEL_KEYS } f
 
 test('matches published base and cache read prices per million tokens', () => {
   const cases = [
+    ['claude-fable-5-2', 8, 40, 0.2],
+    ['claude-mythos-5-2', 8, 40, 0.2],
+    ['claude-opus-5-6', 4, 20, 0.2],
+    ['claude-sonnet-5-6', 2, 10, 0.1],
+    ['gpt-6.3-astra', 8, 40, 0.4],
+    ['gpt-5.6-sol', 5, 30, 0.5],
     ['claude-fable-5-1', 10, 50, 0.25],
     ['claude-fable-5', 10, 50, 1],
     ['claude-mythos-5-1', 10, 50, 0.25],
@@ -21,9 +27,9 @@ test('matches published base and cache read prices per million tokens', () => {
   for (const [model, input, output, cacheRead] of cases) {
     const price = priceFor(model);
     assert.ok(price, model);
-    assert.equal(costOf(price, { in: 1e6, out: 0, cr: 0, c5: 0, c1: 0 }), input, model);
-    assert.equal(costOf(price, { in: 0, out: 1e6, cr: 0, c5: 0, c1: 0 }), output, model);
-    assert.equal(costOf(price, { in: 0, out: 0, cr: 1e6, c5: 0, c1: 0 }), cacheRead, model);
+    assert.equal(costOf(price, { in: 1e6, out: 0, cr: 0, c5: 0, c1: 0, prompt: 1000 }), input, model);
+    assert.equal(costOf(price, { in: 0, out: 1e6, cr: 0, c5: 0, c1: 0, prompt: 1000 }), output, model);
+    assert.equal(costOf(price, { in: 0, out: 0, cr: 1e6, c5: 0, c1: 0, prompt: 1000 }), cacheRead, model);
   }
 });
 
@@ -106,4 +112,10 @@ test('OpenAI and Google models are priced from their public tables; cache reads 
   assert.equal(costOf(priceFor('gemini-3.1-pro-preview'), { in: 1e5, out: 1e5, cr: 0, c5: 0, c1: 0, prompt: 200001 }), 2.2);
   assert.equal(priceFor('codex-auto-review'), null); // no public price
   assert.equal(priceFor('/data/models/x/hy3.gguf'), null);
+});
+
+test('a price step applies from its day on, whatever day the report is made', () => {
+  const million = { in: 1e6, out: 0, cr: 0, c5: 0, c1: 0 };
+  assert.equal(costOf(priceFor('gemini-4-argon', '2026-11-30'), million), 2);
+  assert.equal(costOf(priceFor('gemini-4-argon', '2026-12-01'), million), 4);
 });
