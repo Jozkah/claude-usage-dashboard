@@ -53,9 +53,8 @@ test('fetchGrokStatus: ok, no login, expired, privacy mode, rate limit, bad shap
     assert.equal((await fetchGrokStatus(acc, { fetchImpl: async () => json(401, {}) })).status, 'expired');
     const privacy = await fetchGrokStatus(acc, { fetchImpl: async () => json(403, { error: 'WKE=privacy-mode:legacy' }) });
     assert.match(privacy.message, /Privacy Mode/);
-    let waited = 0;
-    const limited = await fetchGrokStatus(acc, { fetchImpl: async () => json(429, {}), onRateLimit: (w) => { waited = w; }, now: () => 1000 });
-    assert.equal(limited.retryAt, 1000 + waited);
+    const limited = await fetchGrokStatus(acc, { fetchImpl: async () => json(429, {}) });
+    assert.deepEqual(limited.limited, { retryAfterMs: 0 });
     assert.equal((await fetchGrokStatus(acc, { fetchImpl: async () => json(200, { nope: 1 }) })).status, 'error');
     assert.match((await fetchGrokStatus(acc, { fetchImpl: async () => { throw new Error('boom'); } })).message, /boom/);
   } finally { fs.rmSync(d, { recursive: true, force: true }); }

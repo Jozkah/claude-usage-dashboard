@@ -1,3 +1,5 @@
+import { rateLimited } from './usage-schedule.js';
+
 /**
  * Cursor plan usage. Cursor keeps no readable login file, so the account is read with a Cursor API key from the
  * server's environment: CURSOR_API_KEY_<ACCOUNT_ID> for that account, else CURSOR_API_KEY. The key is traded for
@@ -42,9 +44,9 @@ export function parseCursorUsage(data) {
 /**
  * Status object for one Cursor account, in the same shape as a Claude account's.
  * @param {{ id: string, name: string, configDir: string }} acc
- * @param {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number, env?: NodeJS.ProcessEnv, onRateLimit?: (waitMs: number) => void }} [opts]
+ * @param {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number, env?: NodeJS.ProcessEnv }} [opts]
  */
-export async function fetchCursorStatus(acc, { fetchImpl = fetch, now = Date.now, timeout = CURSOR_TIMEOUT_MS, env = process.env, onRateLimit } = {}) {
+export async function fetchCursorStatus(acc, { fetchImpl = fetch, now = Date.now, timeout = CURSOR_TIMEOUT_MS, env = process.env } = {}) {
   const base = { id: acc.id, name: acc.name, configDir: acc.configDir, provider: 'cursor', fetchedAt: now() };
   const apiKey = cursorApiKey(acc.id, env);
   if (!apiKey) {
@@ -59,16 +61,13 @@ export async function fetchCursorStatus(acc, { fetchImpl = fetch, now = Date.now
   try {
     const ex = await json(`${CURSOR_API}/auth/exchange_user_api_key`, apiKey, {});
     if (ex.status === 401 || ex.status === 403) return { ...base, status: 'expired', message: 'Cursor refused this API key. Create a new one in Cursor and update the environment variable.' };
-    if (ex.status === 429) {
-      const wait = 5 * 60 * 1000;
-      if (onRateLimit) onRateLimit(wait);
-      return { ...base, status: 'error', retryAt: now() + wait, message: 'Cursor is rate limiting usage. Next try in 5 min.' };
-    }
+    if (ex.status === 429) return rateLimited(base, ex, 'Cursor');
     if (!ex.ok) return { ...base, status: 'error', message: 'Cursor key exchange answered HTTP ' + ex.status + '.' };
     const token = (await ex.json())?.accessToken;
     if (typeof token !== 'string' || !token) return { ...base, status: 'error', message: 'Unexpected response format (Cursor may have changed the endpoint).' };
     const res = await json(`${CURSOR_API}/aiserver.v1.DashboardService/GetCurrentPeriodUsage`, token, {});
     if (res.status === 401 || res.status === 403) return { ...base, status: 'expired', message: 'Cursor refused the usage request. Check that the API key belongs to a paid plan.' };
+    if (res.status === 429) return rateLimited(base, res, 'Cursor');
     if (!res.ok) return { ...base, status: 'error', message: 'Cursor usage endpoint answered HTTP ' + res.status + '.' };
     const { windows } = parseCursorUsage(await res.json());
     if (!windows.length) return { ...base, status: 'error', message: 'Cursor reported no plan usage for this account.' };

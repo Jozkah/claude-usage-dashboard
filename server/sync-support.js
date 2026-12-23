@@ -121,7 +121,8 @@ export function moveToTrash(file, label, { stateDir, keep = 200 } = {}) {
 export function writeFileAtomic(file, content, { stillValid } = {}) {
   const temp = `${file}.sync-${crypto.randomUUID()}.tmp`;
   try {
-    const fd = fs.openSync(temp, 'wx');
+    // A login file is readable by its owner only (Linux, macOS), and has to stay that way.
+    const fd = fs.openSync(temp, 'wx', (fs.statSync(file, { throwIfNoEntry: false })?.mode ?? 0o666) & 0o777);
     try { fs.writeFileSync(fd, content); fs.fsyncSync(fd); }
     finally { fs.closeSync(fd); }
     if (stillValid && !stillValid()) return false;

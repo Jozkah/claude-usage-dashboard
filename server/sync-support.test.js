@@ -57,6 +57,16 @@ test('an atomic write reaches the disk before it replaces the old file', () => {
   } finally { mock.restoreAll(); fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a replaced file keeps its permissions', { skip: process.platform === 'win32' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-mode-'));
+  try {
+    const file = path.join(root, 'login.json');
+    fs.writeFileSync(file, 'old', { mode: 0o600 });
+    writeFileAtomic(file, 'new');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a backup can hold given content instead of a copy of the file', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-sync-content-'));
   try {

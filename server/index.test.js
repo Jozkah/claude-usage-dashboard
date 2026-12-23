@@ -82,8 +82,10 @@ test('code-setup sync is mock-blocked before body handling', async () => {
 });
 
 test('/api/history validates params and supports since', async () => {
-  const bad = ['key=nope', 'range=99y', 'since=abc', 'since=-5', 'since=1.5'];
+  const bad = ['key=../x', 'key=Nope', 'range=99y', 'since=abc', 'since=-5', 'since=1.5'];
   for (const q of bad) assert.equal((await call('GET', '/api/history?id=personal&' + q)).status, 400, q);
+  // Codex, Grok, Cursor and OpenCode have windows of their own
+  for (const key of ['monthly', 'monthly_auto', 'monthly_api', 'subscription']) assert.equal((await call('GET', `/api/history?id=personal&key=${key}&range=7d`)).status, 200, key);
   const all = await call('GET', '/api/history?id=personal&key=five_hour&range=6h');
   assert.equal(all.status, 200);
   assert.ok(all.json.points.length > 2);

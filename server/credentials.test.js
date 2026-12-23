@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { refreshCredentials, readCredentials, refreshRejection, loginFileChangedSince, OAUTH_TOKEN_URL, OAUTH_CLIENT_ID } from './credentials.js';
+import { refreshCredentials, readCredentials, refreshProblem, loginFileChangedSince, OAUTH_TOKEN_URL, OAUTH_CLIENT_ID } from './credentials.js';
 
 const NOW = 1_800_000_000_000;
 function setup(oauth) {
@@ -73,9 +73,9 @@ test('remembers why Anthropic refused the refresh token, and clears it after a r
   const dir = setup(stale);
   const refused = async () => ({ ok: false, status: 400, json: async () => ({ error: 'invalid_grant', error_description: 'Refresh token not found or invalid' }) });
   await refreshCredentials(dir, stale, opts(refused));
-  assert.deepEqual(refreshRejection(dir), { status: 400, reason: 'Refresh token not found or invalid' });
+  assert.deepEqual(refreshProblem(dir), { kind: 'refused', reason: 'Refresh token not found or invalid' });
   await refreshCredentials(dir, stale, { fetchImpl: ok({ access_token: 'new', refresh_token: 'r2', expires_in: 60 }), now: () => NOW + 60_000, retryMs: 0 });
-  assert.equal(refreshRejection(dir), null);
+  assert.equal(refreshProblem(dir), null);
 });
 
 test('loginFileChangedSince sees a login file written after the given time', async () => {
@@ -102,4 +102,67 @@ test('concurrent calls share one request', async () => {
   const [a, b] = await Promise.all([refreshCredentials(dir, stale, opts(f)), refreshCredentials(dir, stale, opts(f))]);
   assert.equal(calls, 1);
   assert.equal(a.accessToken, b.accessToken);
+});
+
+test('a missing connection or a server error is no refusal, and is tried again after a minute', async () => {
+  for (const [answer, reason] of [
+    [async () => { throw new Error('offline'); }, 'offline'],
+    [async () => ({ ok: false, status: 503, json: async () => { throw new Error('html'); } }), 'HTTP 503'],
+    [async () => ({ ok: false, status: 429, json: async () => ({ error: { type: 'rate_limit_error', message: 'Slow down' } }) }), 'Slow down'],
+  ]) {
+    const dir = setup(stale);
+    assert.equal(await refreshCredentials(dir, stale, { fetchImpl: answer, now: () => NOW }), null);
+    assert.deepEqual(refreshProblem(dir), { kind: 'offline', reason });
+    const back = { fetchImpl: ok({ access_token: 'new', refresh_token: 'r2', expires_in: 28800 }), now: () => NOW + 61_000 };
+    assert.equal((await refreshCredentials(dir, stale, back)).accessToken, 'new');
+    assert.equal(refreshProblem(dir), null);
+  }
+});
+
+test('the refresh token is not used up when the new login could not be saved', async () => {
+  const dir = setup(stale);
+  const file = path.join(dir, '.credentials.json');
+  fs.chmodSync(file, 0o444); // like a read-only mount in Docker
+  let calls = 0;
+  try {
+    assert.equal(await refreshCredentials(dir, stale, opts(async () => { calls++; return ok({ access_token: 'new', refresh_token: 'r2' })(); })), null);
+    assert.equal(calls, 0);
+    assert.equal(refreshProblem(dir).kind, 'readonly');
+  } finally { fs.chmodSync(file, 0o644); }
+});
+
+test('a login that could not be saved is kept and saved later', async () => {
+  const dir = setup(stale);
+  const sent = [];
+  const fetchImpl = async (_url, init) => { sent.push(JSON.parse(init.body).refresh_token); return ok({ access_token: `a${sent.length}`, refresh_token: `next${sent.length}`, expires_in: 28800 })(); };
+  const blocked = () => { throw new Error('EBUSY'); };
+  assert.equal((await refreshCredentials(dir, stale, { ...opts(fetchImpl), writeFile: blocked })).accessToken, 'a1');
+  // Claude Code keeps other tokens in the same file and may change them meanwhile
+  fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ ...read(dir), other: { keep: 2 } }));
+  // next check: the file still holds the used-up token, so asking with it would sign the account out
+  assert.equal((await refreshCredentials(dir, stale, opts(fetchImpl))).accessToken, 'a1');
+  assert.deepEqual(sent, ['r1']);
+  assert.equal(read(dir).claudeAiOauth.refreshToken, 'next1');
+  assert.deepEqual(read(dir).other, { keep: 2 });
+});
+
+test('a login that could not be saved until it expired is renewed from the kept token', async () => {
+  const dir = setup(stale);
+  const sent = [];
+  const fetchImpl = async (_url, init) => { sent.push(JSON.parse(init.body).refresh_token); return ok({ access_token: `a${sent.length}`, refresh_token: `next${sent.length}`, expires_in: 28800 })(); };
+  const blocked = () => { throw new Error('EBUSY'); };
+  await refreshCredentials(dir, stale, { ...opts(fetchImpl), writeFile: blocked });
+  assert.equal((await refreshCredentials(dir, stale, { fetchImpl, now: () => NOW + 10 * 3_600_000, retryMs: 0 })).accessToken, 'a2');
+  assert.deepEqual(sent, ['r1', 'next1']);
+  assert.equal(read(dir).claudeAiOauth.refreshToken, 'next2');
+});
+
+test('the new login is saved even when Claude Code emptied the file after its own attempt was refused', async () => {
+  const dir = setup(stale);
+  const fresh = await refreshCredentials(dir, stale, opts(async () => {
+    fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { ...stale, accessToken: '', refreshToken: '', expiresAt: 0 } }));
+    return ok({ access_token: 'mine', refresh_token: 'r2', expires_in: 28800 })();
+  }));
+  assert.equal(fresh.accessToken, 'mine');
+  assert.equal(read(dir).claudeAiOauth.refreshToken, 'r2');
 });

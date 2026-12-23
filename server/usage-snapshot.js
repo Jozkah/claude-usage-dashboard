@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { visibleUsageWindows } from './plan-limits.js';
 
 /** Cached windows whose reset time has passed no longer describe the current period: flag them. */
-function markExpired(windows, now) {
+export function markExpired(windows, now) {
   return windows.map((window) => {
     const at = Date.parse(window?.resetsAt || '');
     return Number.isFinite(at) && at <= now ? { ...window, expired: true } : window;

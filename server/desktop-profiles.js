@@ -205,3 +205,13 @@ export function findDesktopProfiles({ platform = process.platform, home = os.hom
   if (platform === 'darwin') return findMacDesktopProfiles(home);
   throw new Error('Desktop session sync currently supports Windows and macOS.');
 }
+
+/**
+ * Whether Claude Desktop noted that the sign-in of this profile is too old. It then gets no new tokens, so chats fail
+ * to start with "Your sign-in has expired" until a person logs out and in again; Desktop removes the note after that.
+ * @param {string} directory
+ */
+export function desktopNeedsSignIn(directory) {
+  try { return Boolean(JSON.parse(fs.readFileSync(path.join(directory, 'config.json'), 'utf8').replace(/^\uFEFF/, ''))['oauth:staleSessionLatch']); }
+  catch { return false; } // no Desktop profile, or being written right now
+}

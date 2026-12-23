@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { CURSOR_API, parseCursorUsage } from './cursor.js';
+import { rateLimited } from './usage-schedule.js';
 
 /**
  * Grok Build subscription usage. Current CLI logins use cursor::session and the dashboard RPC;
@@ -56,9 +57,9 @@ export function parseGrokUsage(data) {
 /**
  * Status object for one Grok Build account, in the same shape as a Claude account's.
  * @param {{ id: string, name: string, configDir: string }} acc configDir already expanded
- * @param {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number, onRateLimit?: (waitMs: number) => void }} [opts]
+ * @param {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number }} [opts]
  */
-export async function fetchGrokStatus(acc, { fetchImpl = fetch, now = Date.now, timeout = GROK_TIMEOUT_MS, onRateLimit } = {}) {
+export async function fetchGrokStatus(acc, { fetchImpl = fetch, now = Date.now, timeout = GROK_TIMEOUT_MS } = {}) {
   const base = { id: acc.id, name: acc.name, configDir: acc.configDir, provider: 'grok', fetchedAt: now() };
   const auth = await readGrokAuth(acc.configDir);
   if (!auth) {
@@ -81,11 +82,7 @@ export async function fetchGrokStatus(acc, { fetchImpl = fetch, now = Date.now, 
       try { detail = String((await res.json())?.error || ''); } catch { /* not JSON */ }
       return { ...base, status: 'error', message: detail.includes('privacy-mode') ? 'Switch your xAI account to Privacy Mode to show Grok usage limits.' : 'xAI refused the usage request (HTTP 403).' };
     }
-    if (res.status === 429) {
-      const wait = 5 * 60 * 1000;
-      if (onRateLimit) onRateLimit(wait);
-      return { ...base, status: 'error', retryAt: now() + wait, message: 'xAI is rate limiting usage. Next try in 5 min.' };
-    }
+    if (res.status === 429) return rateLimited(base, res, 'xAI');
     if (!res.ok) return { ...base, status: 'error', message: 'xAI usage endpoint answered HTTP ' + res.status + '.' };
     const { windows } = currentLogin ? parseCursorUsage(await res.json()) : parseGrokUsage(await res.json());
     if (!windows.length) return { ...base, status: 'error', message: 'Unexpected response format (xAI may have changed the endpoint).' };

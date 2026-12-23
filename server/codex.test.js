@@ -65,10 +65,9 @@ test('reports expired, missing, refused, rate-limited and broken responses witho
   const run = (r) => fetchCodexStatus(acc(home(good())), { now: () => NOW, fetchImpl: r });
   assert.equal((await run(reply(401, {}))).status, 'expired');
   assert.match((await run(reply(403, {}))).message, /403/);
-  let waited = 0;
-  const limited = await fetchCodexStatus(acc(home(good())), { now: () => NOW, fetchImpl: reply(429, {}), onRateLimit: (w) => { waited = w; } });
+  const limited = await fetchCodexStatus(acc(home(good())), { now: () => NOW, fetchImpl: reply(429, {}) });
   assert.equal(limited.status, 'error');
-  assert.equal(limited.retryAt, NOW + waited);
+  assert.deepEqual(limited.limited, { retryAfterMs: 0 });
   assert.match((await run(reply(200, { rate_limit: {} }))).message, /Unexpected response/);
   assert.match((await run(async () => { throw new Error('offline'); })).message, /offline/);
 });

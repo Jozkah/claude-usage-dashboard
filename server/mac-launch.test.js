@@ -12,5 +12,7 @@ test('macOS Desktop profile data directories stay separate', () => {
 test('Terminal script quotes config paths and rejects untrusted commands', () => {
   const script = macTerminalScript('claude auth login', "/Users/o'connor/.claude-work");
   assert.match(script, /CLAUDE_CONFIG_DIR='\/Users\/o'\\''connor\/\.claude-work'/);
+  // the default folder: Claude Code must not see the variable, also not an inherited one
+  assert.match(macTerminalScript('claude', undefined), /\nunset CLAUDE_CONFIG_DIR\nexec claude\n/);
   assert.throws(() => macTerminalScript('claude; rm -rf ~', '/Users/me/.claude'), /Invalid CLI command/);
 });

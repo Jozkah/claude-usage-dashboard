@@ -12,12 +12,13 @@ export function macDesktopDataDir(profile, home = os.homedir()) {
     : path.posix.join(support, 'ClaudeProfiles', profile.name);
 }
 
+/** `configDir` undefined: the tool uses its default folder. */
 export function macTerminalScript(command, configDir, envName = 'CLAUDE_CONFIG_DIR') {
   if (!/^[A-Z_][A-Z0-9_]*$/.test(envName)) throw new Error('Invalid environment variable name.');
   if (!/^[a-z][a-z0-9-]*(?: (?:auth )?[a-z][a-z0-9-]*)*$/i.test(command)) {
     throw new Error('Invalid CLI command.');
   }
-  return `#!/bin/sh\nrm -f "$0"\ncd "$HOME"\nexport PATH="$HOME/.local/bin:$PATH"\nexport ${envName}=${shellQuote(configDir)}\nexec ${command}\n`;
+  return `#!/bin/sh\nrm -f "$0"\ncd "$HOME"\nexport PATH="$HOME/.local/bin:$PATH"\n${configDir === undefined ? `unset ${envName}` : `export ${envName}=${shellQuote(configDir)}`}\nexec ${command}\n`;
 }
 
 export function openMacTerminal(command, configDir, envName = 'CLAUDE_CONFIG_DIR') {

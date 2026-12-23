@@ -1,0 +1,132 @@
+import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
+import path from 'node:path';
+import { writeFileAtomic } from './sync-support.js';
+
+const TIMEOUT_MS = 30_000;
+const MARGIN_MS = 60_000;
+/** How long a failed renewal is not tried again. A refused login needs a person; a connection is usually back soon. */
+const RETRY_MS = { refused: 10 * 60_000, readonly: 10 * 60_000, offline: 60_000 };
+
+const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const reasonOf = (body) => [body?.error_description, body?.error?.message, body?.error].find((text) => typeof text === 'string' && text);
+
+/** @typedef {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number, retryMs?: number, writeFile?: (file: string, text: string) => unknown }} RenewOptions */
+
+async function canSave(file) {
+  try {
+    await fs.access(file, constants.W_OK);
+    await fs.access(path.dirname(file), constants.W_OK);
+    return true;
+  } catch { return false; }
+}
+
+/**
+ * Renews expired logins the way the command-line tool that owns the file does. A refresh token works once and the
+ * answer holds the next one, so an answer that never reaches the file signs the account out. Therefore nothing is
+ * asked for when the file cannot be written, and a login that could not be saved is kept here until it can.
+ *
+ * @template {{ accessToken?: string, refreshToken?: string, expiresAt?: number | null }} Login
+ * @param {{ fileName: string, parse: (raw: any) => Login | null, request: (login: Login) => { url: string, body: object },
+ *   merge: (raw: any, answer: any, now: number) => any, stringify?: (raw: any) => string }} tool
+ */
+export function createLoginRenewal({ fileName, parse, request, merge, stringify = (raw) => JSON.stringify(raw) }) {
+  /** @type {Map<string, Promise<Login | null>>} one renewal at a time per folder */
+  const running = new Map();
+  /** @type {Map<string, { at: number, kind: 'refused' | 'readonly' | 'offline', reason: string }>} */
+  const problems = new Map();
+  /** @type {Map<string, { replaces: string | undefined, answer: any, at: number }>} renewed, but the file could not be written */
+  const unsaved = new Map();
+
+  /** @param {string} dir @param {Login | null | undefined} stale @param {RenewOptions} options */
+  async function work(dir, stale, { fetchImpl = fetch, now = Date.now, timeout = TIMEOUT_MS, writeFile = writeFileAtomic }) {
+    const file = path.join(dir, fileName);
+    const usable = (login) => Boolean(login?.accessToken && !(Number(login.expiresAt) > 0 && Number(login.expiresAt) < now() + MARGIN_MS));
+    const fail = (kind, reason) => { problems.set(dir, { at: now(), kind, reason }); return null; };
+    /** Null when there is no login; throws when the file cannot be read right now. */
+    const read = async () => {
+      const text = await fs.readFile(file, 'utf8').catch((error) => { if (error.code === 'ENOENT') return null; throw error; });
+      const raw = text === null ? null : JSON.parse(text);
+      const login = raw && parse(raw);
+      return login ? { raw, login } : null;
+    };
+
+    const stored = await read();
+    if (!stored) return null; // keychain or signed out
+    if (usable(stored.login) && stored.login.accessToken !== stale?.accessToken) return stored.login; // already renewed
+
+    /** Puts a renewed login into the file, unless that holds another one by now. The rest of the file stays as it is. */
+    const save = async (renewed) => {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await pause(150); // Windows can hold the file open for a moment (virus scanner, the tool itself)
+        try {
+          const latest = await read();
+          // An emptied login is not a newer one: Claude Code clears it when its own attempt with the used-up token is refused.
+          if (!latest || (latest.login.refreshToken && latest.login.refreshToken !== renewed.replaces)) {
+            unsaved.delete(dir);
+            return usable(latest?.login) ? latest.login : null;
+          }
+          const raw = merge(latest.raw, renewed.answer, renewed.at);
+          writeFile(file, stringify(raw));
+          unsaved.delete(dir);
+          return parse(raw);
+        } catch { /* in use: try again */ }
+      }
+      unsaved.set(dir, renewed);
+      console.warn(`Could not save the renewed login to ${file}. Trying again with the next check.`);
+      return parse(merge(stored.raw, renewed.answer, renewed.at));
+    };
+
+    const kept = unsaved.get(dir);
+    const pending = kept?.replaces === stored.login.refreshToken ? kept : null;
+    const current = pending ? parse(merge(stored.raw, pending.answer, pending.at)) : stored.login;
+    if (pending && usable(current)) return save(pending);
+    if (!current?.refreshToken) return fail('refused', '');
+    if (!(await canSave(file))) return fail('readonly', '');
+
+    const { url, body } = request(current);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    let answer = null;
+    /** @type {['refused' | 'offline', string]} */
+    let failure = ['offline', 'unexpected answer'];
+    try {
+      const res = await fetchImpl(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: controller.signal });
+      if (res.ok) answer = await res.json();
+      else failure = [res.status === 400 || res.status === 401 ? 'refused' : 'offline', reasonOf(await res.json().catch(() => null)) || 'HTTP ' + res.status];
+    } catch (error) {
+      failure = ['offline', controller.signal.aborted ? 'no answer in time' : error instanceof Error ? error.message : String(error)];
+    } finally { clearTimeout(timer); }
+
+    if (typeof answer?.access_token !== 'string' || !answer.access_token) {
+      const latest = await read().catch(() => null); // the tool may have renewed it itself while we asked
+      return usable(latest?.login) && latest.login.accessToken !== stale?.accessToken ? latest.login : fail(...failure);
+    }
+    problems.delete(dir);
+    return save({ replaces: stored.login.refreshToken, answer: { ...pending?.answer, ...answer }, at: now() });
+  }
+
+  return {
+    /**
+     * The renewed login, or null when that is not possible; problem() then says why. Never throws.
+     * @param {string} dir @param {Login | null | undefined} stale the login that no longer works
+     * @param {RenewOptions} [options]
+     * @returns {Promise<Login | null>}
+     */
+    renew(dir, stale, options = {}) {
+      const key = path.resolve(dir);
+      const active = running.get(key);
+      if (active) return active;
+      const last = problems.get(key);
+      if (last && (options.now ?? Date.now)() - last.at < (options.retryMs ?? RETRY_MS[last.kind])) return Promise.resolve(null);
+      const job = work(key, stale, options).catch(() => null).finally(() => running.delete(key));
+      running.set(key, job);
+      return job;
+    },
+    /** Why the last renewal failed: the service said no, there was no usable answer, or the file cannot be written. */
+    problem(dir) {
+      const last = problems.get(path.resolve(dir));
+      return last ? { kind: last.kind, reason: last.reason } : null;
+    },
+  };
+}

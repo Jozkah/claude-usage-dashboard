@@ -6,8 +6,9 @@
  * - Keeps a small usage history so the dashboard can draw trends.
  * - Serves the built web app from ./dist (production) or runs next to Vite (dev).
  *
- * It never refreshes or changes a login. It uses an UNOFFICIAL, undocumented
- * endpoint (the same one Claude Code's /usage uses), so it can break.
+ * An expired login is renewed the way Claude Code does it (DASHBOARD_NO_REFRESH=1
+ * turns that off). Usage comes from an UNOFFICIAL, undocumented endpoint (the
+ * same one Claude Code's /usage uses), so it can break.
  */
 
 import http from 'node:http';
@@ -23,11 +24,11 @@ import { createOtherUsageStore, mergeReports } from './other-usage.js';
 import { priceFor } from './pricing.js';
 import { createUsageSnapshot } from './usage-snapshot.js';
 import { startUsageResetWatch } from './usage-reset-watch.js';
-import { visibleUsageWindows } from './plan-limits.js';
-import { nextUsagePollAt } from './usage-schedule.js';
+import { createUsageReader } from './usage-reader.js';
+import { fetchClaudeStatus, CLAUDE_WINDOWS } from './claude-usage.js';
 import { activeSessionState } from './session-activity.js';
 import { shareLocalChats } from './chat-sharing.js';
-import { findDesktopProfiles } from './desktop-profiles.js';
+import { findDesktopProfiles, desktopNeedsSignIn } from './desktop-profiles.js';
 import { openDesktop } from './desktop-window.js';
 import { openMacTerminal } from './mac-launch.js';
 import { desktopLabelSyncStatus } from './desktop-label-sync.js';
@@ -39,28 +40,20 @@ import { fetchCursorStatus } from './cursor.js';
 import { fetchOpenCodeStatus } from './opencode-go.js';
 import { CLI_PROVIDERS, isCliProvider, isClaudeAccount } from './cli-providers.js';
 import { createCodexSessionReader } from './codex-sessions.js';
-import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, streamFile, writeFileAtomic, createInflight,
+import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, streamFile, writeFileAtomic,
   parseAllowedHosts, hostAllowed, guardMutation, SECURITY_HEADERS } from './http-utils.js';
 import { slug, expandHome, normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints,
-  credentialsExpired, desktopProfileFor, loginEnv } from './account-utils.js';
+  desktopProfileFor, loginEnv } from './account-utils.js';
 import { createSessionReader } from './sessions.js';
 import { routeDesktopSessions } from './session-owner.js';
 import { createDesktopLimitReader } from './desktop-limit-events.js';
-import { readCredentials, refreshCredentials, refreshRejection, loginFileChangedSince } from './credentials.js';
+import { loginFileChangedSince } from './credentials.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(__dirname, '..', 'dist');
 
 const PORT = Number(process.env.PORT || 4777);
 const NO_REFRESH = process.env.DASHBOARD_NO_REFRESH === '1';
-const EXPIRED_MESSAGE = 'Login expired and could not be renewed automatically. Use "Sign in for usage" or open Claude Code with this account.';
-/** Names the real reason when Anthropic refused the saved login; the sign-in button fixes it either way. */
-function expiredMessage(configDir) {
-  const rejected = refreshRejection(configDir);
-  return rejected
-    ? `Anthropic rejected the saved login (${rejected.reason}). Use "Sign in for usage" once; usage then updates by itself.`
-    : EXPIRED_MESSAGE;
-}
 const HOST = process.env.HOST || '127.0.0.1';
 const MOCK = process.env.MOCK === '1';
 const DATA_DIR = process.env.DATA_DIR || os.homedir();
@@ -73,8 +66,6 @@ const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || '';
 const CONFIG_FILE = path.join(DATA_DIR, '.claude-usage-dashboard.json');
 const HISTORY_FILE = path.join(DATA_DIR, '.claude-usage-history.json');
 const USAGE_SNAPSHOT_FILE = path.join(DATA_DIR, '.claude-usage-latest.json');
-const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
-const CACHE_MS = 55 * 1000;
 const DESKTOP_AUTO_SYNC = ['win32', 'darwin'].includes(process.platform) && !MOCK && !ACCOUNTS_DIR && process.env.DESKTOP_AUTO_SYNC !== '0';
 /** What the Desktop sync last reported; see createDesktopSync().
  * @type {{ lastRun: number | null, lastError: string | null, profiles: Record<string, { open: boolean, waiting: number, working: number }> }} */
@@ -120,9 +111,11 @@ function claudeProcessTree() {
 /** Opens a terminal window that runs `command` with the folder of an account. */
 async function openTerminal(command, configDir, provider) {
   const variable = provider ? provider.env : 'CLAUDE_CONFIG_DIR';
+  // Claude Code keeps the settings of its default folder outside of it, unless the variable names that folder.
+  const folder = !provider && path.resolve(configDir) === path.join(os.homedir(), '.claude') ? undefined : configDir;
   const child = process.platform === 'darwin'
-    ? openMacTerminal(command, configDir, variable || 'CLAUDE_CONFIG_DIR')
-    : spawn('cmd.exe', ['/k', command], { env: loginEnv({ ...process.env, ...(variable ? { [variable]: configDir } : {}) }),
+    ? openMacTerminal(command, folder, variable || 'CLAUDE_CONFIG_DIR')
+    : spawn('cmd.exe', ['/k', command], { env: loginEnv({ ...process.env, ...(variable ? { [variable]: folder } : {}) }),
       cwd: os.homedir(), detached: true, stdio: 'ignore', windowsHide: false });
   await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
   child.unref();
@@ -166,10 +159,7 @@ function startAccountSync() {
   for (const t of timers) t.unref();
   return () => { for (const t of timers) { clearTimeout(t); clearInterval(t); } };
 }
-const backoff = new Map(); // accountId -> { until, wait } after HTTP 429
-const MIN_FORCE_MS = 10 * 1000;
 const HISTORY_KEEP_MS = 8 * 864e5;
-const UPSTREAM_TIMEOUT_MS = 20 * 1000;
 
 /* ------------------------------------------------------------------ */
 /* accounts                                                            */
@@ -235,18 +225,6 @@ function saveAccounts(accounts) {
   writeFileAtomic(CONFIG_FILE, JSON.stringify({ accounts }, null, 2));
 }
 
-/* ------------------------------------------------------------------ */
-/* reading the login (never leaves this process)                       */
-/* ------------------------------------------------------------------ */
-
-function planLabel(c) {
-  const t = String(c.subscriptionType || '').toLowerCase();
-  if (!t) return null;
-  const m = String(c.rateLimitTier || '').match(/(\d+)x/);
-  if (t === 'ultra' || (t === 'max' && m?.[1] === '20')) return 'Ultra (x20)';
-  if (t === 'max' && m?.[1] === '5') return 'Max (x5)';
-  return cap(t);
-}
 function displayPlanName(plan) {
   if (/^Max\s+20x$/i.test(String(plan || ''))) return 'Ultra (x20)';
   if (/^Max\s+5x$/i.test(String(plan || ''))) return 'Max (x5)';
@@ -256,34 +234,6 @@ function displayPlanName(plan) {
 /* ------------------------------------------------------------------ */
 /* querying usage                                                      */
 /* ------------------------------------------------------------------ */
-
-const LABELS = {
-  five_hour: '5-hour session',
-  seven_day: 'Weekly · all models',
-  seven_day_opus: 'Weekly · Opus',
-  seven_day_sonnet: 'Weekly · Sonnet',
-  seven_day_oauth_apps: 'Weekly · OAuth apps',
-  extra_usage: 'Extra usage',
-};
-
-function parseWindows(data) {
-  const out = [];
-  for (const [key, v] of Object.entries(data || {})) {
-    // Anthropic also returns unnamed codename keys (e.g. iguana_necktie); skip anything we can't label.
-    if (!LABELS[key]) continue;
-    if (v && typeof v === 'object' && typeof v.utilization === 'number') {
-      out.push({
-        key,
-        label: LABELS[key],
-        used: Math.max(0, Math.min(100, Math.round(v.utilization * 10) / 10)),
-        resetsAt: v.resets_at || null,
-      });
-    }
-  }
-  const rank = (k) => (k === 'five_hour' ? 0 : k === 'seven_day' ? 1 : 2);
-  out.sort((a, b) => rank(a.key) - rank(b.key));
-  return out;
-}
 
 /* Open Claude Code chats per account: async, cached 3 s per config folder, files older than 24 h count as dead. */
 const readSessions = createSessionReader({ inContainer: Boolean(ACCOUNTS_DIR) }); // host pids are not visible in Docker
@@ -297,94 +247,14 @@ async function safeSessions(acc, paused = new Map()) {
   try { return await readSessions(expandHome(acc.configDir), paused); } catch { return []; }
 }
 
-async function fetchStatus(acc) {
-  if (acc.provider === 'opencode') {
-    const status = await fetchOpenCodeStatus({ id: acc.id, name: acc.name, configDir: expandHome(acc.configDir) },
-      { onRateLimit: (wait) => backoff.set(acc.id, { until: Date.now() + wait, wait }) });
-    return { ...status, configDir: acc.configDir };
-  }
-  if (acc.provider === 'cursor') {
-    const status = await fetchCursorStatus({ id: acc.id, name: acc.name, configDir: expandHome(acc.configDir) },
-      { onRateLimit: (wait) => backoff.set(acc.id, { until: Date.now() + wait, wait }) });
-    return { ...status, configDir: acc.configDir };
-  }
-  if (acc.provider === 'grok') {
-    const status = await fetchGrokStatus({ id: acc.id, name: acc.name, configDir: expandHome(acc.configDir) },
-      { onRateLimit: (wait) => backoff.set(acc.id, { until: Date.now() + wait, wait }) });
-    return { ...status, configDir: acc.configDir };
-  }
-  if (acc.provider === 'codex') {
-    const status = await fetchCodexStatus({ id: acc.id, name: acc.name, configDir: expandHome(acc.configDir) },
-      { onRateLimit: (wait) => backoff.set(acc.id, { until: Date.now() + wait, wait }), refresh: NO_REFRESH ? null : undefined });
-    return { ...status, configDir: acc.configDir };
-  }
-  const base = { id: acc.id, name: acc.name, configDir: acc.configDir, fetchedAt: Date.now() };
-  let creds;
-  try { creds = await readCredentials(expandHome(acc.configDir)); } catch (e) {
-    return { ...base, status: 'error', message: 'Could not read the login: ' + (e && e.message ? e.message : e) };
-  }
-  if (!creds || !creds.accessToken) {
-    return { ...base, status: 'no_login', message: 'No Claude Code login found in this config folder. Claude Desktop can be signed in separately.' };
-  }
-  const configDir = expandHome(acc.configDir);
-  // Renew a stale access token ourselves (disable with DASHBOARD_NO_REFRESH=1); Claude Code only does it when it runs.
-  const renew = async () => (NO_REFRESH ? null : refreshCredentials(configDir, creds));
-  if (credentialsExpired(creds, Date.now())) {
-    const fresh = await renew();
-    if (fresh && fresh.accessToken) creds = { ...creds, ...fresh };
-  }
-  const plan = planLabel(creds);
-  if (credentialsExpired(creds, Date.now())) {
-    return { ...base, plan, status: 'expired', message: expiredMessage(configDir) };
-  }
-  // One timeout covers connecting AND reading the body.
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
-  try {
-    const call = (token) => fetch(USAGE_URL, {
-      headers: {
-        Authorization: 'Bearer ' + token,
-        'anthropic-beta': 'oauth-2025-04-20',
-        'Content-Type': 'application/json',
-        'User-Agent': 'claude-usage-dashboard/1.0',
-      },
-      signal: controller.signal,
-    });
-    let res = await call(creds.accessToken);
-    if (res.status === 401) { // rejected token (revoked or clock skew): one renewal attempt, then retry once
-      const fresh = await renew();
-      if (fresh && fresh.accessToken && fresh.accessToken !== creds.accessToken) res = await call(fresh.accessToken);
-    }
-    if (res.status === 401) {
-      return { ...base, plan, status: 'expired', message: expiredMessage(configDir) };
-    }
-    if (res.status === 403) {
-      return { ...base, plan, status: 'error', message: 'Usage endpoint refused the login (HTTP 403). Re-login may not help; the login may lack access or be blocked.' };
-    }
-    if (res.status === 429) {
-      const ra = Number(res.headers.get('retry-after'));
-      const prev = backoff.get(acc.id);
-      const wait = Number.isFinite(ra) && ra > 0
-        ? Math.min(ra * 1000, 60 * 60 * 1000)
-        : Math.min((prev ? prev.wait : 60 * 1000) * 2, 60 * 60 * 1000);
-      backoff.set(acc.id, { until: Date.now() + wait, wait });
-      return { ...base, plan, status: 'error', retryAt: Date.now() + wait, message: 'Anthropic is rate limiting usage. Next try in ' + Math.ceil(wait / 60000) + ' min.' };
-    }
-    if (!res.ok) {
-      let detail = '';
-      try { detail = (await res.text()).replace(/\s+/g, ' ').slice(0, 120); } catch { /* no body */ }
-      return { ...base, plan, status: 'error', message: 'Usage endpoint answered HTTP ' + res.status + '.' + (detail ? ' ' + detail : '') };
-    }
-    const raw = await res.json();
-    const windows = parseWindows(raw);
-    if (!windows.length) {
-      return { ...base, plan, status: 'error', message: 'Unexpected response format (Anthropic may have changed the endpoint). See raw data.', raw };
-    }
-    return { ...base, plan, status: 'ok', windows, raw };
-  } catch (e) {
-    const msg = controller.signal.aborted ? 'request timed out after ' + UPSTREAM_TIMEOUT_MS / 1000 + ' s' : (e && e.message ? e.message : e);
-    return { ...base, plan, status: 'error', message: 'Could not reach Anthropic: ' + msg };
-  } finally { clearTimeout(timer); }
+const FETCHERS = { codex: fetchCodexStatus, grok: fetchGrokStatus, cursor: fetchCursorStatus, opencode: fetchOpenCodeStatus };
+async function fetchStatus(acc, index, previous) {
+  if (MOCK) return mockStatus(acc, index);
+  const account = { id: acc.id, name: acc.name, configDir: expandHome(acc.configDir) };
+  const refresh = NO_REFRESH ? null : undefined; // undefined: renew an expired login
+  const status = isCliProvider(acc.provider) ? await FETCHERS[acc.provider](account, { refresh })
+    : await fetchClaudeStatus(account, { refresh, hadNoSeat: previous?.status === 'no_seat' });
+  return { ...status, configDir: acc.configDir };
 }
 
 /* ------------------------------------------------------------------ */
@@ -414,7 +284,7 @@ function mockStatus(acc, idx) {
   const now = Date.now();
   const mk = (key, period) => ({
     key,
-    label: LABELS[key],
+    label: CLAUDE_WINDOWS[key],
     used: mockValue(idx, key, now),
     resetsAt: new Date((Math.floor(now / period) + 1) * period).toISOString(),
   });
@@ -506,62 +376,14 @@ function getHistory(id, key, rangeKey, since = null) {
 /* status cache                                                        */
 /* ------------------------------------------------------------------ */
 
-const cache = new Map();
 const latestUsage = MOCK ? null : createUsageSnapshot(USAGE_SNAPSHOT_FILE);
-
-const inflight = createInflight();
-const lastLivePoll = new Map(); // accountId -> ms of last upstream attempt
-const PAUSED_RECHECK_MS = 15 * 60 * 1000; // slow poll while a window sits at 100%
-
-function getStatus(acc, index, force) {
-  return inflight(acc.id, () => loadStatus(acc, index, force));
-}
-
-async function loadStatus(acc, index, force) {
-  latestUsage?.seedFromHistory(acc, history[acc.id], LABELS, cache.get(acc.id)?.value?.plan);
-  const hit = cache.get(acc.id);
-  const age = hit ? Date.now() - hit.at : Infinity;
-  const previous = hit?.value ?? latestUsage?.peek(acc);
-  // extra_usage is not a reset-bound limit, so it never pauses polling.
-  const pausable = previous?.windows
-    ? { ...previous, windows: previous.windows.filter((w) => w.key !== 'extra_usage') } : previous;
-  const nextPollAt = previous?.nextPollAt || nextUsagePollAt(pausable, Date.now());
-  const sinceLive = lastLivePoll.get(acc.id) || 0;
-  // A new login file (sign-in or Claude Code renewal) means the paused account should be read now, not at its reset.
-  const recheckDue = Date.now() - sinceLive >= PAUSED_RECHECK_MS
-    || await loginFileChangedSince(expandHome(acc.configDir), sinceLive);
-  if (previous && nextPollAt > Date.now() && !force && !recheckDue) {
-    latestUsage?.deferUntil(acc, nextPollAt);
-    const paused = previous.stale
-      ? { ...previous, nextPollAt, staleMessage: 'Next usage check at estimated reset.' }
-      : { ...previous, nextPollAt };
-    if (hit) hit.value = paused;
-    return paused;
-  }
-  if (hit && ((age < CACHE_MS && !force) || age < MIN_FORCE_MS)) return hit.value;
-  // Respect rate limits even on manual refresh.
-  const bo = backoff.get(acc.id);
-  if (bo && Date.now() < bo.until && previous) return previous;
-
-  lastLivePoll.set(acc.id, Date.now());
-  /** @type {any} */
-  let value;
-  try { value = MOCK ? mockStatus(acc, index) : await fetchStatus(acc); } catch (e) {
-    value = { id: acc.id, name: acc.name, configDir: acc.configDir, fetchedAt: Date.now(), status: 'error',
-      message: 'Could not check usage: ' + (e && e.message ? e.message : e) };
-  }
-  if (value.windows) value = { ...value, windows: visibleUsageWindows(value.plan, value.windows) };
-  if (value.status === 'ok') {
-    backoff.delete(acc.id);
-    recordHistory(acc.id, value.windows);
-    latestUsage?.remember(acc, value);
-  } else if (latestUsage) {
-    value = latestUsage.fallback(acc, value);
-    if (value.windows) value = { ...value, windows: visibleUsageWindows(value.plan, value.windows) };
-  }
-  cache.set(acc.id, { at: Date.now(), value });
-  return value;
-}
+const usage = createUsageReader({
+  fetchStatus,
+  snapshot: latestUsage,
+  seed: (acc, plan) => latestUsage?.seedFromHistory(acc, history[acc.id], CLAUDE_WINDOWS, plan),
+  loginChangedSince: (acc, at) => loginFileChangedSince(expandHome(acc.configDir), at),
+  onReading: recordHistory,
+});
 
 /* ------------------------------------------------------------------ */
 /* http                                                                */
@@ -612,10 +434,13 @@ function serveStatic(req, res, pathname) {
 }
 
 const MOCK_WINDOWS = { work: { open: true, waiting: 12, working: 0 } };
-/** The open Claude Desktop window of an account, for its row in the dashboard. */
-function desktopWindow(account) {
-  const window = (MOCK ? MOCK_WINDOWS : desktopSyncStatus.profiles)[desktopIdOf(account)];
-  return window?.open ? { desktop: { waiting: window.waiting, working: window.working, canRestart: process.platform === 'win32' } } : {};
+/** What the dashboard shows about the Claude Desktop of an account. */
+function desktopState(account, profiles) {
+  const id = desktopIdOf(account);
+  const window = (MOCK ? MOCK_WINDOWS : desktopSyncStatus.profiles)[id];
+  const signIn = MOCK ? id === 'side' : Boolean(profiles[id]) && desktopNeedsSignIn(profiles[id]);
+  if (!window?.open && !signIn) return {};
+  return { desktop: { waiting: window?.waiting ?? 0, working: window?.working ?? 0, canRestart: Boolean(window?.open) && process.platform === 'win32', signIn } };
 }
 
 async function handler(req, res) {
@@ -633,7 +458,7 @@ async function handler(req, res) {
     if (req.method === 'GET' && url.pathname === '/api/usage') {
       const force = url.searchParams.get('force') === '1';
       const accounts = loadAccounts();
-      const statuses = await Promise.all(accounts.map((a, i) => getStatus(a, i, force)));
+      const statuses = await Promise.all(accounts.map((a, i) => usage.get(a, i, force)));
       // sessions: async, cached 3 s per config folder; usage is cached longer
       let profiles = {};
       if (['win32', 'darwin'].includes(process.platform) && !MOCK) {
@@ -651,9 +476,9 @@ async function handler(req, res) {
       const resumedElsewhere = new Set(sessionLists.flatMap((list) => list.filter((session) => session.state !== 'paused').map((session) => session.id)));
       sessionLists = sessionLists.map((list) => list.filter((session) => session.state !== 'paused' || !resumedElsewhere.has(session.id)));
       sessionLists = sessionLists.map((list) => list.map(({ pid, ...session }) => session));
-      const list = statuses.map((v, i) => ({ ...v, plan: /^Team$/i.test(v.plan || '') ? `Team (${accounts[i].seatTier ? cap(accounts[i].seatTier) : 'seat unknown'})` : displayPlanName(v.plan),
+      const list = statuses.map((v, i) => ({ ...v, plan: /^Team$/i.test(v.plan || '') ? `Team (${v.status === 'no_seat' ? 'no seat' : accounts[i].seatTier ? cap(accounts[i].seatTier) : 'seat unknown'})` : displayPlanName(v.plan),
         seatTier: accounts[i].seatTier || null, name: accounts[i].name, configDir: accounts[i].configDir, ...(accounts[i].provider ? { provider: accounts[i].provider } : {}),
-        ...desktopWindow(accounts[i]),
+        ...desktopState(accounts[i], profiles),
         sessions: MOCK ? [] : sessionLists[i] }));
       return sendJson(res, 200, { serverTime: Date.now(), mock: MOCK, accounts: list });
     }
@@ -675,7 +500,7 @@ async function handler(req, res) {
       const id = url.searchParams.get('id') || '';
       const key = url.searchParams.get('key') || 'five_hour';
       const range = url.searchParams.get('range') || '24h';
-      if (!Object.hasOwn(LABELS, key)) return sendJson(res, 400, { error: 'Unknown usage key.' });
+      if (!/^[a-z0-9_]{1,40}$/.test(key)) return sendJson(res, 400, { error: 'Unknown usage key.' });
       if (!Object.hasOwn(RANGES, range)) return sendJson(res, 400, { error: 'Unknown range.' });
       const sinceRaw = url.searchParams.get('since');
       let since = null;
@@ -864,11 +689,8 @@ async function handler(req, res) {
       const before = loadAccounts();
       if (!before.some((a) => a.id === id)) return sendJson(res, 404, { error: 'Account not found.' });
       saveAccounts(before.filter((a) => a.id !== id));
-      cache.delete(id);
-      backoff.delete(id);
-      lastLivePoll.delete(id);
+      usage.forget(id);
       if (Object.hasOwn(history, id)) { delete history[id]; saveHistory(); }
-      latestUsage?.forget(id);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -993,7 +815,7 @@ export function start({ port = PORT, host = HOST, scanner = !MOCK, desktopSync =
       if (!MOCK) {
         const stop = startUsageResetWatch({
           accounts: () => claudeAccounts(),
-          getStatus: (acc, index) => getStatus(acc, index, true),
+          getStatus: (acc, index) => usage.get(acc, index, true),
           logFile: path.join(DATA_DIR, 'usage-resets.jsonl'),
         });
         server.once('close', stop);

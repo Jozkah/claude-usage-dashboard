@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { rateLimited } from './usage-schedule.js';
 
 /**
  * OpenCode Go subscription usage (session, weekly, monthly). The key is the one OpenCode itself stores in its data
@@ -73,9 +74,9 @@ export function parseOpenCodeUsage(data) {
 /**
  * Status object for one OpenCode account, in the same shape as a Claude account's.
  * @param {{ id: string, name: string, configDir: string }} acc configDir (OpenCode's data folder) already expanded
- * @param {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number, env?: NodeJS.ProcessEnv, onRateLimit?: (waitMs: number) => void }} [opts]
+ * @param {{ fetchImpl?: typeof fetch, now?: () => number, timeout?: number, env?: NodeJS.ProcessEnv }} [opts]
  */
-export async function fetchOpenCodeStatus(acc, { fetchImpl = fetch, now = Date.now, timeout = OPENCODE_TIMEOUT_MS, env = process.env, onRateLimit } = {}) {
+export async function fetchOpenCodeStatus(acc, { fetchImpl = fetch, now = Date.now, timeout = OPENCODE_TIMEOUT_MS, env = process.env } = {}) {
   const base = { id: acc.id, name: acc.name, configDir: acc.configDir, provider: 'opencode', fetchedAt: now() };
   const keys = await readOpenCodeKeys(acc.configDir, env);
   if (!keys.length) {
@@ -91,11 +92,7 @@ export async function fetchOpenCodeStatus(acc, { fetchImpl = fetch, now = Date.n
     }
     if (res.status === 401) return { ...base, status: 'expired', message: 'OpenCode refused the key. Run "opencode auth login" again.' };
     if (res.status === 403) return { ...base, status: 'error', message: 'This OpenCode key has no Go subscription, so there are no limits to show.' };
-    if (res.status === 429) {
-      const wait = 5 * 60 * 1000;
-      if (onRateLimit) onRateLimit(wait);
-      return { ...base, status: 'error', retryAt: now() + wait, message: 'OpenCode is rate limiting usage. Next try in 5 min.' };
-    }
+    if (res.status === 429) return rateLimited(base, res, 'OpenCode');
     if (!res.ok) return { ...base, status: 'error', message: 'OpenCode usage endpoint answered HTTP ' + res.status + '.' };
     const { windows } = parseOpenCodeUsage(await res.json());
     if (!windows.length) return { ...base, status: 'error', message: 'Unexpected response format (OpenCode may have changed the endpoint).' };
