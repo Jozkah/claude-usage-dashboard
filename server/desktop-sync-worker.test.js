@@ -8,6 +8,7 @@ import path from 'node:path';
 // Empty Desktop install and data folder: the worker finds no profiles, so nothing real is read or written.
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-worker-'));
 process.env.LOCALAPPDATA = path.join(sandbox, 'local');
+process.env.HOME = sandbox; // where a Mac has them
 process.env.DATA_DIR = path.join(sandbox, 'data');
 fs.mkdirSync(path.join(process.env.LOCALAPPDATA, 'Packages'), { recursive: true });
 fs.mkdirSync(process.env.DATA_DIR, { recursive: true });
@@ -45,8 +46,12 @@ test('manual Desktop sync is answered by the worker thread with a result or an e
   assert.equal(initial.status, 200);
   assert.equal(initial.json.lastRun, null);
 
-  // The sandbox has no Claude Desktop profiles, so the sync reports that instead of running.
+  // The sandbox has no Claude Desktop profiles, so the sync reports that instead of running. A Mac just has nothing to do.
   const synced = await call('POST', '/api/chats/sync-desktop');
+  if (process.platform === 'darwin') {
+    assert.deepEqual([synced.status, synced.json.copied], [200, {}]);
+    return;
+  }
   assert.equal(synced.status, 409);
   assert.equal(typeof synced.json.error, 'string');
   assert.ok(synced.json.error.length > 0);

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createChatIndex, findDesktopProfiles } from './desktop-profiles.js';
-import { desktopStartTimes, desktopStartedAt } from './desktop-running.js';
+import { desktopStartTimes } from './desktop-running.js';
 import { syncDesktopChats } from './desktop-chat-sync.js';
 import { syncDesktopSidebars } from './desktop-label-sync.js';
 import { importVscodeChats } from './vscode-chat-import.js';
@@ -22,9 +22,10 @@ const pause = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
  * Keeps the chats and the sidebar of all Claude Desktop accounts the same. One instance per process: it remembers what
  * it has read, so a round without changes costs a few file listings.
  * @param {{ home?: string, stateDir?: string, findProfiles?: () => Record<string, string>, log?: Pick<Console, 'log' | 'warn'>,
- *   closeDesktop?: (profile: string) => Promise<void> }} [options]
+ *   startTimes?: typeof desktopStartTimes, closeDesktop?: (profile: string) => Promise<void> }} [options]
  */
-export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles = findDesktopProfiles, log = console, closeDesktop } = {}) {
+export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles = findDesktopProfiles, log = console, startTimes = desktopStartTimes, closeDesktop } = {}) {
+  const isClosed = (profile) => startTimes({ profile }).profile === null;
   const index = createChatIndex();
   const transcripts = new Map();
   const worktreeLogs = createWorktreeLogs();
@@ -52,7 +53,7 @@ export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles 
   async function round({ settleMs } = {}) {
     const profiles = findProfiles();
     const ids = Object.keys(profiles);
-    const startedAt = await desktopStartTimes(profiles);
+    const startedAt = startTimes(profiles);
     seen = { profiles, startedAt };
     /** @type {{ file: string, error: string }[]} */
     const errors = [];
@@ -63,13 +64,13 @@ export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles 
     const known = Object.fromEntries(ids.map((id) => [id, [...index.read(profiles[id])?.chats.values() || []].flatMap(({ facts }) => facts || [])]));
     let worktrees = 0;
     for (const id of ids.filter((id) => startedAt[id] === null)) {
-      try { worktrees += repairWorktreeList(profiles[id], known[id], { stateDir, stillClosed: () => process.platform === 'darwin' || desktopStartedAt(profiles[id]) === null }); }
+      try { worktrees += repairWorktreeList(profiles[id], known[id], { stateDir, stillClosed: () => isClosed(profiles[id]) }); }
       catch (error) { errors.push({ file: profiles[id], error: error instanceof Error ? error.message : String(error) }); }
     }
     worktreeLogs.follow(Object.values(known).flat(), logFolders);
     const scratch = process.platform === 'win32' ? linkScratchWorkspaces(profiles, { home, index }) : { linked: 0, created: 0 };
     const sidebar = ids.length > 1
-      ? await syncDesktopSidebars(profiles, { index, targets: ids.filter((id) => startedAt[id] === null), stateDir, errors }) : null;
+      ? await syncDesktopSidebars(profiles, { index, targets: ids.filter((id) => startedAt[id] === null), isClosed, stateDir, errors }) : null;
 
     add(status.copied, chats.copied);
     add(status.updated, chats.updated);
@@ -125,7 +126,7 @@ export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles 
      */
     async tick({ everyMs = 10_000 } = {}) {
       const before = seen.startedAt;
-      const startedAt = await desktopStartTimes(seen.profiles);
+      const startedAt = startTimes(seen.profiles);
       const closed = Object.keys(startedAt).some((id) => before[id] && before[id] !== startedAt[id]);
       seen.startedAt = startedAt;
       if (closed || Date.now() >= nextRound) {
@@ -146,7 +147,7 @@ export function createDesktopSync({ home = os.homedir(), stateDir, findProfiles 
       const profiles = findProfiles();
       const profile = profiles[id];
       if (!profile) throw new Error('This account has no Claude Desktop profile yet.');
-      seen = { profiles, startedAt: await desktopStartTimes(profiles) };
+      seen = { profiles, startedAt: startTimes(profiles) };
       if (seen.startedAt[id] === null) return;
       const refuseWhileWorking = () => {
         const working = workingIn(id);

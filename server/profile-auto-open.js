@@ -10,14 +10,14 @@ export const AUTO_OPEN_PROFILES = { work: 'Work', third: 'Third' }; // profile i
  */
 export function createProfileAutoOpen({ launch, targets = AUTO_OPEN_PROFILES, load = () => null, save = () => {} }) {
   let state = load() || { session: 0, opened: [] };
-  /** @param {Record<string, number | null> | undefined} startedAt profile id -> when its window was started, null while closed */
+  /** @param {Record<string, number | null> | undefined} startedAt profile id -> when its window was started, null while closed; only the profiles this computer has */
   return function observe(startedAt) {
     const session = startedAt?.personal;
     if (!session) return [];
     if (state.session !== session) state = { session, opened: [] }; // Personal was started anew
     const opened = [];
     for (const [id, name] of Object.entries(targets)) {
-      if (startedAt[id] || state.opened.includes(id)) continue;
+      if (startedAt[id] !== null || state.opened.includes(id)) continue;
       state = { session, opened: [...state.opened, id] }; // before launching, so a failed launch is not retried every poll
       save(state);
       launch(name);

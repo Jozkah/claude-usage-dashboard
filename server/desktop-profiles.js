@@ -199,8 +199,9 @@ export function findDesktopProfiles({ platform = process.platform, home = os.hom
   throw new Error('Desktop session sync currently supports Windows and macOS.');
 }
 
-/** Where the Claude Desktop of a profile writes its logs. The installed app (Personal) has moved them out of its profile. */
-export function desktopLogFolder(id, profile, local = process.env.LOCALAPPDATA) {
+/** Where the Claude Desktop of a profile writes its logs. On Windows the installed app (Personal) has moved them out of its profile. */
+export function desktopLogFolder(id, profile, { platform = process.platform, home = os.homedir(), local = process.env.LOCALAPPDATA } = {}) {
+  if (platform === 'darwin') return path.join(home, 'Library', 'Logs', 'Claude'); // one for all
   const own = path.join(profile, 'logs');
   if (id !== 'personal' || !local) return own;
   const installed = path.join(local, 'Claude', 'logs');

@@ -44,6 +44,7 @@ import { HttpError, sendJson, parseJsonBody, decodeId, resolveStaticPath, stream
 import { slug, expandHome, localAccounts, normalizeAccounts, uniqueIds, validateConfigDir, newClaudeConfigDir, sanitizeHistory, historyPoints,
   desktopProfileFor, dropSessionVariables, terminalEnv } from './account-utils.js';
 import { createSessionReader } from './sessions.js';
+import { listMacProcessesAsync } from './mac-windows.js';
 import { routeDesktopSessions } from './session-owner.js';
 import { createDesktopLimitReader } from './desktop-limit-events.js';
 import { loginFileChangedSince } from './credentials.js';
@@ -74,7 +75,7 @@ let desktopSyncStatus = { lastRun: null, lastError: null, profiles: {} };
 /** @typedef {{ ok: boolean, result?: any, error?: string }} DesktopReply */
 /** @type {DesktopReply} */
 const NO_DESKTOP_SYNC = { ok: false, error: 'Desktop sync is not running. It starts again within half a minute.' };
-/** @type {(type: 'sync' | 'restart', data?: object) => Promise<DesktopReply>} */
+/** @type {(type: 'sync' | 'close', data?: object) => Promise<DesktopReply>} */
 let askDesktopSync = async () => NO_DESKTOP_SYNC;
 
 /** The id of the Claude Desktop profile that goes with an account ('personal', 'work', ...), or null. */
@@ -83,14 +84,11 @@ function desktopIdOf(account) {
   return profile && (profile.kind === 'personal' ? 'personal' : profile.name.toLowerCase());
 }
 
-let claudeProcesses = { at: 0, value: [], pending: null };
-function claudeProcessTree() {
-  if (claudeProcesses.pending) return claudeProcesses.pending;
-  if (Date.now() - claudeProcesses.at < 10_000) return Promise.resolve(claudeProcesses.value);
+function listWindowsProcesses() {
   const script = '@(Get-CimInstance Win32_Process -Filter "Name = \'Claude.exe\'" | ' +
     'Select-Object ProcessId,ParentProcessId,ExecutablePath,@{Name="CommandLine";Expression={ ' +
     'if ($_.CommandLine -match "--user-data-dir" -and $_.CommandLine -notmatch "--type=") { $_.CommandLine } else { "" } }}) | ConvertTo-Json -Compress';
-  claudeProcesses.pending = new Promise((resolve) => {
+  return new Promise((resolve) => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
       { encoding: 'utf8', timeout: 10000, windowsHide: true }, (error, stdout) => {
         let processes = [];
@@ -100,9 +98,19 @@ function claudeProcessTree() {
             processes = Array.isArray(parsed) ? parsed : [parsed];
           }
         } catch { /* keep sessions in their original folders when process lookup fails */ }
-        claudeProcesses = { at: Date.now(), value: processes, pending: null };
         resolve(processes);
       });
+  });
+}
+
+let claudeProcesses = { at: 0, value: [], pending: null };
+function claudeProcessTree() {
+  if (claudeProcesses.pending) return claudeProcesses.pending;
+  if (Date.now() - claudeProcesses.at < 10_000) return Promise.resolve(claudeProcesses.value);
+  // The page waits for this, so on a Mac it goes on with the last list when a new one takes long.
+  claudeProcesses.pending = (process.platform === 'darwin' ? listMacProcessesAsync(3000).catch(() => claudeProcesses.value) : listWindowsProcesses()).then((value) => {
+    claudeProcesses = { at: Date.now(), value, pending: null };
+    return value;
   });
   return claudeProcesses.pending;
 }
@@ -443,7 +451,7 @@ const MOCK_WINDOWS = { work: { open: true, waiting: 12, working: 0 } };
 function desktopState(account) {
   const window = (MOCK ? MOCK_WINDOWS : desktopSyncStatus.profiles)[desktopIdOf(account)];
   if (!window?.open) return {};
-  return { desktop: { waiting: window.waiting, working: window.working, canRestart: process.platform === 'win32' } };
+  return { desktop: { waiting: window.waiting, working: window.working } };
 }
 
 async function handler(req, res) {
@@ -472,7 +480,7 @@ async function handler(req, res) {
         return profiles[id] ? readDesktopLimits(desktopLogFolder(id, profiles[id])) : new Map();
       };
       let sessionLists = MOCK ? [] : await Promise.all(accounts.map((account) => safeSessions(account, pausedFor(account))));
-      if (process.platform === 'win32' && !MOCK && sessionLists.some((list) => list.some((session) => session.pid))) {
+      if (Object.keys(profiles).length && sessionLists.some((list) => list.some((session) => session.pid))) {
         try { sessionLists = routeDesktopSessions(accounts, sessionLists, profiles, await claudeProcessTree()); }
         catch { sessionLists = routeDesktopSessions(accounts, sessionLists, {}, []); }
       }
@@ -684,8 +692,12 @@ async function handler(req, res) {
       const id = decodeId(url.pathname.split('/')[3]);
       const account = loadAccounts().find((candidate) => candidate.id === id);
       if (!account) return sendJson(res, 404, { error: 'Account not found.' });
-      const reply = await askDesktopSync('restart', { profile: desktopIdOf(account) });
-      return reply.ok ? sendJson(res, 200, { ok: true }) : sendJson(res, 409, { error: reply.error });
+      const reply = await askDesktopSync('close', { profile: desktopIdOf(account) });
+      if (!reply.ok) return sendJson(res, 409, { error: reply.error });
+      try {
+        await openDesktop(desktopProfileFor(expandHome(account.configDir), os.homedir()));
+        return sendJson(res, 200, { ok: true });
+      } catch (error) { return sendJson(res, 409, { error: `Could not open Claude: ${error.message}` }); }
     }
 
     if (req.method === 'DELETE' && url.pathname.startsWith('/api/accounts/')) {
@@ -765,6 +777,7 @@ function startDesktopSync({ auto }) {
     current.unref(); // the server's own lifetime decides when to stop; the worker must not keep the process alive
     current.on('message', (msg) => {
       if (msg.type === 'status') desktopSyncStatus = msg.status;
+      else if (msg.type === 'open') openDesktop({ kind: 'profile', name: msg.name }).catch((error) => console.warn(`Desktop: could not open ${msg.name}: ${error.message}`));
       else if (waiting.has(msg.id)) { const done = waiting.get(msg.id); waiting.delete(msg.id); done(msg); }
     });
     current.on('error', (error) => {

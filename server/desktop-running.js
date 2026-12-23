@@ -1,7 +1,7 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { listMacProcesses, macWindowsOf } from './mac-windows.js';
 
 /**
  * When the Claude Desktop using this profile started, or null while it is closed (Windows).
@@ -21,19 +21,14 @@ export function desktopStartedAt(profile, { bootedAt = Date.now() - os.uptime() 
   return stat.mtimeMs >= bootedAt - 5 * 60_000 ? stat.mtimeMs : null;
 }
 
-const listMacProcesses = () => new Promise((resolve, reject) => {
-  execFile('ps', ['-axo', 'command='], { encoding: 'utf8', timeout: 10_000 }, (error, stdout) => error ? reject(error) : resolve(stdout));
-});
-
 /**
- * Profile id -> start time, or null for a closed one. macOS does not tell which profile a Claude process uses, so there
- * any running Claude counts for every profile and the time says nothing.
+ * Profile id -> when its Claude Desktop was started, or null for a closed one.
  * @param {Record<string, string>} profiles
- * @param {{ platform?: NodeJS.Platform, listProcesses?: () => Promise<string> }} [options]
- * @returns {Promise<Record<string, number | null>>}
+ * @param {{ platform?: NodeJS.Platform, processes?: import('./mac-windows.js').MacProcess[] }} [options]
+ * @returns {Record<string, number | null>}
  */
-export async function desktopStartTimes(profiles, { platform = process.platform, listProcesses = listMacProcesses } = {}) {
-  if (platform !== 'darwin') return Object.fromEntries(Object.entries(profiles).map(([id, profile]) => [id, desktopStartedAt(profile)]));
-  const running = String(await listProcesses()).split(/\r?\n/).some((line) => /Claude\.app\/Contents\/MacOS\/Claude(?:\s|$)/.test(line));
-  return Object.fromEntries(Object.keys(profiles).map((id) => [id, running ? 1 : null]));
+export function desktopStartTimes(profiles, { platform = process.platform, processes } = {}) {
+  const running = platform === 'darwin' ? processes || listMacProcesses() : [];
+  const startedAt = (profile) => (platform === 'darwin' ? macWindowsOf(profile, running)[0]?.startedAt ?? null : desktopStartedAt(profile));
+  return Object.fromEntries(Object.entries(profiles).map(([id, profile]) => [id, startedAt(profile)]));
 }

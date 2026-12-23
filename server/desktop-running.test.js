@@ -28,21 +28,12 @@ test('a profile runs while its lock file exists, since the time the lock was mad
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test('reports the start time of every Windows profile', async () => {
+test('reports the start time of every Windows profile', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-running-all-'));
   try {
     const started = Date.now() - 1000;
-    const times = await desktopStartTimes({ personal: profile(root, 'a', started), work: profile(root, 'b') }, { platform: 'win32' });
+    const times = desktopStartTimes({ personal: profile(root, 'a', started), work: profile(root, 'b') }, { platform: 'win32' });
     assert.equal(Math.round(times.personal / 1000), Math.round(started / 1000));
     assert.equal(times.work, null);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
-});
-
-test('on a Mac any running Claude counts for every profile', async () => {
-  const profiles = { personal: '/x/Claude', work: '/x/Work' };
-  const listed = (lines) => async () => lines;
-  const line = '/Applications/Claude.app/Contents/MacOS/Claude';
-  const open = await desktopStartTimes(profiles, { platform: 'darwin', listProcesses: listed(`/bin/zsh\n${line}\n`) });
-  assert.ok(open.personal && open.work);
-  assert.deepEqual(await desktopStartTimes(profiles, { platform: 'darwin', listProcesses: listed('/bin/zsh\n') }), { personal: null, work: null });
 });

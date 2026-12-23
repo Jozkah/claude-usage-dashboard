@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { desktopStartTimes } from './desktop-running.js';
 import { createDesktopSync } from './desktop-sync.js';
 import { writeSidebar } from './test-sidebar.js';
 
@@ -38,6 +39,7 @@ async function withDesktop(ids, use) {
   };
   for (const id of ids) fs.mkdirSync(leaf(id), { recursive: true });
   w.desktop = createDesktopSync({ home, stateDir: path.join(home, 'state'), findProfiles: () => profiles, log: { log: () => {}, warn: () => {} },
+    startTimes: (of) => desktopStartTimes(of, { platform: 'win32' }),
     closeDesktop: async (profile) => { w.closed.push(path.basename(profile)); fs.rmSync(path.join(profile, 'lockfile')); } });
   try { await use(w); }
   finally { fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }); }

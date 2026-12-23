@@ -109,7 +109,7 @@ export default function App() {
       { group: 'Open', icon: <Terminal />, label: 'Open Claude Code', hint: `In a new terminal as ${target.name}.`, run: () => void runAction(() => openClaude(target.id, 'code', target.name), 'Could not open Claude Code.') },
       { group: 'Open', icon: <Monitor />, label: 'Open Claude Desktop', hint: 'Its Desktop login is separate: log out in Desktop once, then sign in to this account.', run: () => void runAction(() => openClaude(target.id, 'desktop', target.name), 'Could not open Claude Desktop.') },
     ];
-    if (target.desktop?.canRestart) {
+    if (target.desktop) {
       out.push({ group: 'Open', icon: <RotateCw />, label: 'Restart Claude Desktop', hint: 'Shows what changed in the other accounts.', run: () => { setContextAccount(null); setToRestart(target); } });
     }
     // source for chat sharing: the 'personal' account when present, otherwise any other account

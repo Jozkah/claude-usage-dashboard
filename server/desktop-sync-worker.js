@@ -1,23 +1,20 @@
 // Keeps the chats and the sidebar of all Claude Desktop accounts the same, on its own thread: the work uses synchronous
-// file calls, which would stall the HTTP server. The main thread asks for a sync or for a window restart, and reads the
-// status that is published here.
-import os from 'node:os';
+// file calls, which would stall the HTTP server. The main thread asks for a sync or to close a window, reads the status that
+// is published here, and opens all windows.
 import { parentPort, workerData } from 'node:worker_threads';
-import { desktopProfileFor } from './account-utils.js';
-import { configDirOf, createDesktopSync } from './desktop-sync.js';
-import { closeDesktop, openDesktop } from './desktop-window.js';
+import { createDesktopSync } from './desktop-sync.js';
+import { closeDesktop } from './desktop-window.js';
 import { createProfileAutoOpen } from './profile-auto-open.js';
 import { loadState, saveState } from './sync-support.js';
 
 const CHECK_MS = 2000;
 const PREPARE_LOGS_MS = 50;
-const windows = process.platform === 'win32';
 const desktop = createDesktopSync({ closeDesktop });
 
 const autoOpen = createProfileAutoOpen({
   launch: (name) => {
     console.log(`Desktop: opening ${name} with the main Claude`);
-    openDesktop({ kind: 'profile', name }).catch((error) => console.warn(`Desktop: could not open ${name}: ${error.message}`));
+    parentPort.postMessage({ type: 'open', name });
   },
   load: () => loadState(undefined, 'auto-open', null),
   save: (state) => { saveState(undefined, 'auto-open', state); },
@@ -35,12 +32,7 @@ const next = (work) => {
 
 const requests = {
   sync: () => next(() => desktop.sync({ settleMs: 0 })),
-  async restart({ profile }) {
-    if (!windows) throw new Error('Quit Claude Desktop and open it again yourself; it cannot be restarted from here on this system.');
-    await next(() => desktop.close(profile));
-    // Not in the queue: the launcher asks for a sync before it starts Claude.
-    await openDesktop(desktopProfileFor(configDirOf(profile), os.homedir()));
-  },
+  close: ({ profile }) => next(() => desktop.close(profile)),
 };
 
 parentPort.on('message', async ({ type, id, data }) => {
@@ -53,10 +45,7 @@ parentPort.on('message', async ({ type, id, data }) => {
 
 async function check() {
   try {
-    await next(async () => {
-      const startedAt = await desktop.tick();
-      if (windows) autoOpen(startedAt);
-    });
+    await next(async () => { autoOpen(await desktop.tick()); });
   } catch { /* logged and part of the status */ }
   publish();
   setTimeout(check, CHECK_MS);
@@ -65,5 +54,5 @@ async function check() {
 publish();
 if (workerData.auto) {
   check();
-  if (windows) setInterval(desktop.prepareLogs, PREPARE_LOGS_MS); // on a Mac no window has linked logs
+  setInterval(desktop.prepareLogs, PREPARE_LOGS_MS);
 }

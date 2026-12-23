@@ -28,6 +28,13 @@ test('skips a profile that is already running', () => {
   assert.deepEqual(launched, ['Third']);
 });
 
+test('an account that this computer does not have is not made', () => {
+  const { launched, observe } = setup();
+  assert.deepEqual(observe({ personal: 100 }), []);
+  assert.deepEqual(observe({ personal: 100, work: null }), ['Work']);
+  assert.deepEqual(launched, ['Work']);
+});
+
 test('a new Personal session opens the profiles again, however short the break was', () => {
   const { launched, observe } = setup();
   observe(state({ personal: 100 }));

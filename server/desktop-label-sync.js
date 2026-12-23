@@ -3,7 +3,7 @@ import path from 'node:path';
 import { mergeSidebars, wasReset } from './sidebar-merge.js';
 import { organizeDesktopFolders } from './desktop-folder-organizer.js';
 import { createChatIndex, listLeaves, signedInScope } from './desktop-profiles.js';
-import { desktopStartedAt } from './desktop-running.js';
+import { desktopStartTimes } from './desktop-running.js';
 import { createBackup, listBackups, writeFileAtomic, loadState, saveState } from './sync-support.js';
 
 /*
@@ -111,8 +111,8 @@ async function openStore(folder) {
 
 // Works out the change on the backup copy, so the real store is only open for the write itself: a Claude that starts
 // meanwhile could not open it. `beforeCommit` runs right before the write and returns a function that undoes it.
-/** @param {string} profile @param {string} scope @param {any} groups @param {any} sections @param {{ beforeCommit: () => () => void, stateDir?: string }} options */
-async function writeSidebarStore(profile, scope, groups, sections, { beforeCommit, stateDir }) {
+/** @param {string} profile @param {string} scope @param {any} groups @param {any} sections @param {{ beforeCommit: () => () => void, isClosed: (profile: string) => boolean, stateDir?: string }} options */
+async function writeSidebarStore(profile, scope, groups, sections, { beforeCommit, isClosed, stateDir }) {
   const root = path.join(profile, 'Local Storage', 'leveldb');
   const backup = createBackup(root, '', { keep: 3, stateDir });
   let undo = null;
@@ -121,7 +121,7 @@ async function writeSidebarStore(profile, scope, groups, sections, { beforeCommi
     let ops;
     try { ops = await buildSidebarOps(copy, scope, groups, sections); }
     finally { await copy.close(); }
-    if (desktopStartedAt(profile) !== null) throw new Error('Claude was opened in the meantime.');
+    if (!isClosed(profile)) throw new Error('Claude was opened in the meantime.');
     undo = beforeCommit();
     const store = await openStore(root);
     try { await store.batch(ops); }
@@ -227,10 +227,12 @@ function countChanges(a, b) {
 
 /**
  * @param {Record<string, string>} profiles id -> Desktop profile folder, the main account first
- * @param {{ index?: ReturnType<typeof createChatIndex>, targets?: string[], stateDir?: string, errors?: { file: string, error: string }[] }} [options]
+ * @param {{ index?: ReturnType<typeof createChatIndex>, targets?: string[], isClosed?: (profile: string) => boolean, stateDir?: string, errors?: { file: string, error: string }[] }} [options]
  *   `targets`: the closed accounts, which are written. For the others `waiting` counts what their window does not show yet.
+ *   `isClosed`: asked again right before writing
  */
-export async function syncDesktopSidebars(profiles, { index = createChatIndex(), targets = Object.keys(profiles), stateDir, errors = [] } = {}) {
+export async function syncDesktopSidebars(profiles, { index = createChatIndex(), targets = Object.keys(profiles),
+  isClosed = (profile) => desktopStartTimes({ profile }).profile === null, stateDir, errors = [] } = {}) {
   const accounts = [];
   const records = new Map();
   for (const [id, profile] of Object.entries(profiles)) {
@@ -267,7 +269,7 @@ export async function syncDesktopSidebars(profiles, { index = createChatIndex(),
     if (JSON.stringify(wanted) === JSON.stringify(current)) continue;
     try {
       await writeSidebarStore(profile, scope, next.groups, next.sections, {
-        stateDir,
+        stateDir, isClosed,
         beforeCommit: () => {
           const config = parseConfig(fs.readFileSync(configPath, 'utf8'));
           applySettings(config.preferences.epitaxyPrefs, scope, next);

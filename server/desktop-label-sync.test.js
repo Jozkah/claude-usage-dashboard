@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createBackup, listBackups } from './sync-support.js';
+import { desktopStartedAt } from './desktop-running.js';
 import { syncDesktopSidebars, desktopLabelSyncStatus, encodeLocalStorageValue, decodeLocalStorageValue } from './desktop-label-sync.js';
 import { openStore, signOut, storeKey, writeSidebar } from './test-sidebar.js';
 
@@ -228,7 +229,7 @@ test('an account opened during the sync is not written', () => withProfiles(asyn
   await w.add('work');
   fs.writeFileSync(path.join(w.profiles.work, 'lockfile'), '');
   const errors = [];
-  assert.equal((await w.sync({ errors })).updated, 0);
+  assert.equal((await w.sync({ errors, isClosed: (profile) => desktopStartedAt(profile) === null })).updated, 0);
   assert.match(errors[0].error, /opened in the meantime/);
   assert.deepEqual(w.read('work').groups, []);
 }));

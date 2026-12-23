@@ -161,11 +161,13 @@ test('the log of the installed app is outside its profile, unless an older versi
       fs.writeFileSync(path.join(folder, 'main.log'), '');
       fs.utimesSync(path.join(folder, 'main.log'), new Date(minute * 60e3), new Date(minute * 60e3));
     };
-    const folderOf = (id) => desktopLogFolder(id, path.join(local, 'profile'), local);
+    const folderOf = (id) => desktopLogFolder(id, path.join(local, 'profile'), { platform: 'win32', local });
     assert.equal(folderOf('personal'), folders.own);
     write(folders.own, 1); write(folders.installed, 2);
     assert.deepEqual([folderOf('personal'), folderOf('work')], [folders.installed, folders.own]);
     write(folders.own, 3);
     assert.equal(folderOf('personal'), folders.own);
+    // On a Mac all of them write into the same one.
+    assert.equal(desktopLogFolder('work', folders.own, { platform: 'darwin', home: local }), path.join(local, 'Library', 'Logs', 'Claude'));
   } finally { fs.rmSync(local, { recursive: true, force: true }); }
 });

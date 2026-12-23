@@ -75,7 +75,7 @@ function Chats({ a }: { a: Account }) {
 
 /** Claude Desktop reads chats and groups only when it starts, so an open window falls behind. */
 function RestartNote({ a, onRestart, restarting }: { a: Account; onRestart: (a: Account) => void; restarting: boolean }) {
-  const { waiting = 0, working = 0, canRestart = false } = a.desktop ?? {};
+  const { waiting = 0, working = 0 } = a.desktop ?? {};
   if (!restarting && !waiting) return null;
   return (
     <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[12.5px] text-muted-fg">
@@ -83,7 +83,7 @@ function RestartNote({ a, onRestart, restarting }: { a: Account; onRestart: (a: 
         {restarting ? 'Claude Desktop restarts once it has saved everything…'
           : `Its open Claude window does not show ${waiting} change${waiting === 1 ? '' : 's'} from other accounts yet.`}
       </span>
-      {canRestart && !restarting && (
+      {!restarting && (
         <button
           disabled={working > 0} onClick={() => onRestart(a)}
           title={working ? `${working === 1 ? 'A chat is' : `${working} chats are`} still working in this window` : undefined}

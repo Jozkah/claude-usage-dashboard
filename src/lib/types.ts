@@ -41,7 +41,7 @@ export interface Account {
   windows?: UsageWindow[];
   sessions?: ChatSession[];
   /** Its Claude Desktop. `waiting`: changes from other accounts the open window does not show yet; `working`: chats running in it. */
-  desktop?: { waiting: number; working: number; canRestart: boolean };
+  desktop?: { waiting: number; working: number };
   stale?: boolean;
   staleMessage?: string;
 }

@@ -4,7 +4,7 @@ import { userDataDirFromCommandLine } from './desktop-process-state.js';
 const canonical = (value) => path.win32.normalize(String(value || '')).replace(/[\\/]+$/, '').toLowerCase();
 const packagedDesktop = /\\WindowsApps\\Claude_[^\\]+\\app\\Claude\.exe$/i;
 
-/** Attribute Desktop-created sessions to the profile running their Claude process. */
+/** Attribute Desktop-created sessions to the profile running their Claude process. `processes`: as Windows lists them, or listMacProcesses(). */
 export function routeDesktopSessions(accounts, lists, profiles, processes) {
   const profileByPath = new Map(Object.entries(profiles).map(([id, directory]) => [canonical(directory), id]));
   const accountByProfile = new Map();
@@ -15,20 +15,20 @@ export function routeDesktopSessions(accounts, lists, profiles, processes) {
       : folder.toLowerCase().startsWith('.claude-') ? folder.slice(8).toLowerCase() : null;
     if (profile) accountByProfile.set(profile, account.id);
   }
-  const byPid = new Map(processes.map((process) => [Number(process.ProcessId), process]));
+  const byPid = new Map(processes.map((process) => [Number(process.pid ?? process.ProcessId), process]));
   const owner = (pid) => {
     const seen = new Set();
     while (Number.isInteger(pid) && pid > 0 && !seen.has(pid)) {
       seen.add(pid);
       const process = byPid.get(pid);
       if (!process) break;
-      const dir = userDataDirFromCommandLine(process.CommandLine);
+      const dir = process.profile ?? userDataDirFromCommandLine(process.CommandLine);
       if (dir) {
         const profile = profileByPath.get(canonical(dir));
         return profile ? accountByProfile.get(profile) : null;
       }
       if (!dir && packagedDesktop.test(process.ExecutablePath || '')) return accountByProfile.get('personal');
-      pid = Number(process.ParentProcessId);
+      pid = Number(process.parent ?? process.ParentProcessId);
     }
     return null;
   };
