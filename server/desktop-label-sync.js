@@ -155,12 +155,14 @@ const byKey = (a, b) => a[0] < b[0] ? -1 : 1;
 /** @returns {import('./sidebar-merge.js').Layout} */
 function layoutOf(prefs, scope) {
   const state = prefs['dframe-group-scopes']?.[scope] || {};
+  const { sections } = prefs['dframe-code-sections'][scope];
   return {
     groups: state.groups || [],
     assignments: Object.entries(state.assignments || {}).sort(byKey),
     order: Object.entries(state.order || {}).filter(([, chats]) => chats.length).sort(byKey),
-    manuals: prefs['dframe-code-sections'][scope].sections.filter((section) => section.kind === 'manual').map(({ order, ...section }) => section),
+    manuals: sections.filter((section) => section.kind === 'manual').map(({ order, ...section }) => section),
     ...(state.filedApart && { apart: state.filedApart }),
+    recentsBy: sections.find((section) => section.kind === 'sessions')?.groupBy,
   };
 }
 
@@ -196,12 +198,17 @@ function readSidebars(id, profile, { mayRestore, stateDir }) {
   });
 }
 
-/** The agreed layout as the settings of one account: only its own chats, and its other sections where they were. */
+/**
+ * The agreed layout as the settings of one account: only its own chats, and its other sections where they were.
+ * Unless the person chose something else, Claude lists the chats without a group by project. A new chat has no group
+ * until the next start of its window, so its project would get a second heading there, next to the group of that project.
+ */
 function settingsFor({ prefs, scope, knows }, layout) {
   const old = prefs['dframe-group-scopes']?.[scope];
   const manuals = layout.manuals.map((manual) => ({ ...manual, members: manual.members.filter(knows) }));
   const sections = prefs['dframe-code-sections'][scope].sections
-    .flatMap((section) => section.kind !== 'manual' ? [section] : manuals.length ? [manuals.shift()] : []);
+    .flatMap((section) => section.kind !== 'manual' ? [section] : manuals.length ? [manuals.shift()] : [])
+    .map((section) => section.kind === 'sessions' && layout.groups.length ? { groupBy: 'none', ...section } : section);
   const end = sections.findIndex((section) => section.kind === 'sessions');
   sections.splice(end < 0 ? sections.length : end, 0, ...manuals);
   return {

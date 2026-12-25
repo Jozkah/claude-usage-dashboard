@@ -15,7 +15,7 @@ export const openStore = async (profile, options = {}) => {
 
 /** @param {string} profile @param {string} scope "<account>/<org>" @param {{ groups?: { id: string, name: string }[], assignments?: Record<string, string>, sections?: any, owner?: string }} [sidebar] */
 export async function writeSidebar(profile, scope, { groups = [], assignments = {}, owner = scope.split('/')[0],
-  sections = [{ id: 'pinned', kind: 'pinned' }, ...groups.map(({ id, name }) => ({ id, kind: 'manual', name, members: [] })), { id: 'sessions', kind: 'sessions' }] } = {}) {
+  sections = [{ id: 'pinned', kind: 'pinned' }, ...groups.map(({ id, name }) => ({ id, kind: 'manual', name, members: [] })), { id: 'sessions', kind: 'sessions', groupBy: 'none' }] } = {}) {
   const state = { groups, order: {}, assignments: Object.fromEntries(Object.entries(assignments).map(([chat, group]) => [`code:local_${chat}`, group])) };
   fs.writeFileSync(path.join(profile, 'claude_desktop_config.json'), JSON.stringify({ other: 'setting', preferences: { epitaxyPrefs: {
     'dframe-group-scopes': { [scope]: state }, 'dframe-code-sections': { [scope]: { sections, prefsSeeded: true } } } } }));

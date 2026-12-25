@@ -54,6 +54,8 @@ async function withProfiles(use) {
 
 const trips = { id: 'g-trips', name: 'Trips' };
 const games = { id: 'g-games', name: 'Games' };
+/** Nobody has chosen how Recents is listed: Claude lists it by project then. */
+const byProject = (state, view) => { delete view.sections.at(-1).groupBy; };
 
 test('closed accounts get the groups of all accounts, open ones are only read', () => withProfiles(async (w) => {
   await w.add('personal', { groups: [trips], assignments: { a: trips.id, b: trips.id } });
@@ -189,6 +191,29 @@ test('chats an account does not have are not listed there, but come along later'
   await w.sync();
   assert.deepEqual(w.read('work').chats, { a: 'Trips', b: 'Trips' });
   assert.deepEqual(w.read('personal').chats, { a: 'Trips', b: 'Trips' });
+}));
+
+test('a project gets no second heading in Recents next to its group, unless the person chose that list', () => withProfiles(async (w) => {
+  await w.add('personal', { groups: [trips], assignments: { a: trips.id } });
+  await w.add('work');
+  await w.add('third');
+  for (const id of ['personal', 'work']) w.edit(id, byProject);
+  w.edit('third', (state, view) => { view.sections.at(-1).groupBy = 'folder'; });
+  await w.sync();
+  const recents = (id) => JSON.parse(fs.readFileSync(w.configOf(id), 'utf8')).preferences.epitaxyPrefs['dframe-code-sections'][`${id}-account/org`].sections.at(-1);
+  assert.deepEqual(['personal', 'work', 'third'].map((id) => [recents(id).id, recents(id).groupBy]), [['sessions', 'none'], ['sessions', 'none'], ['sessions', 'folder']]);
+  assert.equal((await w.store('work')).store.codeSidebarByScope['work-account/org'].sections.at(-1).groupBy, 'none');
+  assert.equal((await w.sync()).updated, 0);
+  w.edit('work', byProject);
+  assert.deepEqual((await w.sync({ targets: ['personal', 'third'] })).waiting, { work: 0 }); // nothing to restart a window for
+}));
+
+test('without any group, Recents stays the way Claude lists it', () => withProfiles(async (w) => {
+  for (const id of ['personal', 'work']) {
+    await w.add(id);
+    w.edit(id, byProject);
+  }
+  assert.equal((await w.sync()).updated, 0);
 }));
 
 test('when accounts disagree before the first sync, the one with the most sorted chats counts', () => withProfiles(async (w) => {
