@@ -8,9 +8,10 @@
 
 /**
  * @typedef {{ groups: { id: string, name: string }[], assignments: [string, string | null][], order: [string, string[]][],
- *   manuals: any[], apart?: string[] }} Layout
+ *   manuals: any[], apart?: string[], recentsBy?: string }} Layout
  * `assignments` says null for a chat the person took out of its group; it is not grouped automatically again.
  * `manuals` are the sidebar sections of the groups. `apart` lists chats shown away from their parent chat.
+ * `recentsBy` says how an account lists the chats without a group; it is not merged.
  */
 
 const lower = (value) => String(value ?? '').trim().toLocaleLowerCase();
